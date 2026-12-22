@@ -10,7 +10,58 @@ import threading
 
 
 APP_NAME = "FotoFlux"
-VERSION = "1.0.1"
+VERSION = "1.0.2"
+
+# Undo keeps at most this many steps and roughly this much image data.
+MAX_UNDO_STEPS = 20
+MAX_UNDO_BYTES = 1024 * 1024 * 1024
+
+# (brightness, contrast, saturation, sharpness, blur, temperature)
+NEUTRAL_ADJUSTMENTS = (1.0, 1.0, 1.0, 1.0, 0.0, 0.0)
+
+# EXIF tags that describe how the source file stored its pixels. They are
+# wrong for a newly written file, so they are not copied to it.
+EXIF_STORAGE_TAGS = (
+    254, 255, 256, 257, 258, 259, 262, 266, 273, 277, 278, 279, 284, 317,
+    320, 322, 323, 324, 325, 330, 338, 339, 347, 513, 514, 529, 530, 531,
+    532, 700, 34377, 34675, 37724
+)
+
+
+def to_8bit(image):
+    """Scale a 16/32-bit or floating point grayscale image to 8 bits."""
+    if image.mode.startswith("I;16"):
+        low, high = 0, 65535
+        image = image.convert("I")
+    else:
+        low, high = image.getextrema()
+        if image.mode == "I" and low >= 0:
+            low = 0
+            high = 255 if high <= 255 else max(high, 65535)
+
+    if high <= low:
+        return image.convert("L")
+
+    factor = 255.0 / (high - low)
+    offset = -low * factor
+    return image.convert("F").point(
+        lambda x: x * factor + offset
+    ).convert("L")
+
+
+def split_alpha(image):
+    """Return the RGB part and the transparency channel (or None)."""
+    if image.mode == "RGBA":
+        return image.convert("RGB"), image.getchannel("A")
+    return image.convert("RGB"), None
+
+
+def join_alpha(image, alpha):
+    if alpha is None:
+        return image
+    image = image.convert("RGB")
+    image.putalpha(alpha)
+    return image
 
 
 class FotoFlux:
@@ -23,9 +74,10 @@ class FotoFlux:
 
         self.original = None
         self.current = None
-        self.base_image = None
         self.right_effect_base = None
         self.preview_image = None
+        self.exif = None
+        self.icc_profile = None
         self.undo_stack = []
         self.image_path = None
         self._updating_sliders = False
@@ -34,6 +86,9 @@ class FotoFlux:
         self._selective_busy = False
         self._rembg_session = None
         self._image_revision = 0
+        self._busy = False
+        self._scaled_cache = None
+        self._sliders = []
 
         self.brightness = tk.DoubleVar(value=1.0)
         self.contrast = tk.DoubleVar(value=1.0)
@@ -206,7 +261,7 @@ class FotoFlux:
 
         version = tk.Label(
             topbar,
-            text="PHOTO EDITOR  •  VERSION 1.0.1",
+            text=f"PHOTO EDITOR  •  VERSION {VERSION}",
             font=("Sans", 9),
             fg="#a7adc4",
             bg="#1d2030"
@@ -325,31 +380,7 @@ class FotoFlux:
             resize_left_controls
         )
 
-        def scroll_left_panel(event):
-            if event.num == 4:
-                left_canvas.yview_scroll(-3, "units")
-            elif event.num == 5:
-                left_canvas.yview_scroll(3, "units")
-            else:
-                left_canvas.yview_scroll(
-                    int(-1 * (event.delta / 120) * 3),
-                    "units"
-                )
-
-        left_canvas.bind(
-            "<MouseWheel>",
-            scroll_left_panel
-        )
-
-        left_canvas.bind(
-            "<Button-4>",
-            scroll_left_panel
-        )
-
-        left_canvas.bind(
-            "<Button-5>",
-            scroll_left_panel
-        )
+        self.left_canvas = left_canvas
 
         tk.Label(
             controls,
@@ -520,7 +551,7 @@ class FotoFlux:
 
         self.canvas.bind(
             "<Configure>",
-            lambda event: self.update_display()
+            self.on_canvas_resize
         )
 
         # RIGHT FILTER PANEL
@@ -708,6 +739,23 @@ class FotoFlux:
 
         self.populate_filters()
 
+        # Scroll whichever side panel is under the pointer.
+        for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            self.root.bind_all(sequence, self.scroll_panel)
+
+        # KEYBOARD SHORTCUTS
+
+        for key, command in (
+            ("o", self.open_image),
+            ("s", self.save_image),
+            ("z", self.undo)
+        ):
+            for symbol in (key, key.upper()):
+                self.root.bind(
+                    f"<Control-{symbol}>",
+                    lambda event, run=command: self.run_shortcut(run)
+                )
+
         # BOTTOM BAR
 
         bottom = tk.Frame(
@@ -736,6 +784,72 @@ class FotoFlux:
             fill=tk.BOTH,
             padx=14
         )
+
+    def run_shortcut(self, command):
+
+        command()
+        return "break"
+
+    def scroll_panel(self, event):
+
+        try:
+            widget = self.root.winfo_containing(event.x_root, event.y_root)
+        except KeyError:
+            # The pointer is over a native Tk dialog.
+            return
+
+        while widget is not None:
+            if widget in (self.left_canvas, self.filter_canvas):
+                break
+            widget = widget.master
+
+        if widget is None or widget.yview() == (0.0, 1.0):
+            return
+
+        if event.num == 4 or event.delta > 0:
+            widget.yview_scroll(-3, "units")
+        else:
+            widget.yview_scroll(3, "units")
+
+    # --------------------------------------------------
+    # BACKGROUND TASKS
+    # --------------------------------------------------
+
+    def run_task(self, message, work, finish):
+        """Run work() in a thread, then finish(result, error) in the GUI.
+
+        work() must not touch any Tk object. Editing is blocked meanwhile.
+        """
+        self.cancel_pending_preview()
+        self.set_busy(True)
+        self.status.config(text=message)
+        outcome = {}
+
+        def worker():
+            try:
+                outcome["result"] = work()
+            except Exception as error:
+                outcome["error"] = str(error) or type(error).__name__
+
+        # Not a daemon thread: closing the window must not cut off a save.
+        thread = threading.Thread(target=worker)
+        thread.start()
+
+        def poll():
+            if thread.is_alive():
+                self.root.after(20, poll)
+                return
+            self.set_busy(False)
+            finish(outcome.get("result"), outcome.get("error"))
+
+        self.root.after(5, poll)
+
+    def set_busy(self, busy):
+
+        self._busy = busy
+        self.root.configure(cursor="watch" if busy else "")
+        for slider in self._sliders:
+            slider.configure(state=tk.DISABLED if busy else tk.NORMAL)
 
     # --------------------------------------------------
     # SLIDERS
@@ -796,6 +910,8 @@ class FotoFlux:
             fill=tk.X
         )
 
+        self._sliders.append(slider)
+
     # --------------------------------------------------
     # FILTER LIST
     # --------------------------------------------------
@@ -828,13 +944,17 @@ class FotoFlux:
                 pady=2
             )
 
+        self.filter_canvas.yview_moveto(0)
+
     # --------------------------------------------------
     # OPEN IMAGE
     # --------------------------------------------------
 
     def open_image(self):
 
-        self.cancel_pending_preview()
+        if self._busy:
+            return
+
         path = filedialog.askopenfilename(
             title="Open Image",
             filetypes=[
@@ -848,16 +968,16 @@ class FotoFlux:
 
         try:
 
-            image = Image.open(path)
+            with Image.open(path) as source:
+                image, exif, icc_profile = self.load_image(source)
 
-            image = ImageOps.exif_transpose(image)
-
-            if image.mode not in ("RGB", "RGBA"):
-                image = image.convert("RGB")
-
-            self.original = image.copy()
-            self.current = image.copy()
-            self.base_image = image.copy()
+            # Images are never modified in place, so they can be shared.
+            self.cancel_pending_preview()
+            self.original = image
+            self.current = image
+            self.exif = exif
+            self.icc_profile = icc_profile
+            self.preview_image = None
             self.right_effect_base = None
             self.image_path = path
             self._image_revision += 1
@@ -879,9 +999,69 @@ class FotoFlux:
                 str(error)
             )
 
+    def load_image(self, source):
+        """Return the upright 8-bit image, its EXIF data and color profile."""
+        image = ImageOps.exif_transpose(source)
+        exif = image.getexif()
+        icc_profile = image.info.get("icc_profile")
+
+        # A CMYK or grayscale profile does not describe the RGB image.
+        if image.mode not in ("RGB", "RGBA", "P"):
+            icc_profile = None
+
+        if image.mode.startswith("I") or image.mode == "F":
+            image = to_8bit(image)
+
+        if image.mode not in ("RGB", "RGBA"):
+            transparent = (
+                image.mode in ("LA", "PA", "La", "RGBa")
+                or "transparency" in image.info
+            )
+            image = image.convert("RGBA" if transparent else "RGB")
+        elif image.mode == "RGB" and "transparency" in image.info:
+            image = image.convert("RGBA")
+
+        image.load()
+        return image, exif, icc_profile
+
     # --------------------------------------------------
     # DISPLAY
     # --------------------------------------------------
+
+    def display_size(self):
+
+        return (
+            max(1, self.canvas.winfo_width() - 40),
+            max(1, self.canvas.winfo_height() - 40)
+        )
+
+    def scaled_current(self):
+        """The current image reduced to the visible area (cached)."""
+        size = self.display_size()
+        cache = self._scaled_cache
+
+        if cache is None or cache[0] is not self.current or cache[1] != size:
+            scaled = self.current.copy()
+            scaled.thumbnail(
+                size, Image.Resampling.LANCZOS, reducing_gap=2.0
+            )
+            cache = self._scaled_cache = (self.current, size, scaled)
+
+        return cache[2]
+
+    def on_canvas_resize(self, event=None):
+
+        if self.preview_image is not None and not self._busy:
+            self.on_adjustment_change()
+        self.update_display()
+
+    def refresh_view(self):
+        """Show the current image, with any uncommitted slider values."""
+        if self.get_adjustments() == NEUTRAL_ADJUSTMENTS:
+            self.preview_image = None
+            self.update_display()
+        else:
+            self.update_live_preview()
 
     def update_display(self):
 
@@ -894,17 +1074,13 @@ class FotoFlux:
         if canvas_width < 10 or canvas_height < 10:
             return
 
-        image = self.preview_image if self.preview_image is not None else self.current
-
-        display_image = image.copy()
-
-        display_image.thumbnail(
-            (
-                canvas_width - 40,
-                canvas_height - 40
-            ),
-            Image.Resampling.LANCZOS
-        )
+        if self.preview_image is not None:
+            display_image = self.preview_image.copy()
+            display_image.thumbnail(
+                self.display_size(), Image.Resampling.LANCZOS
+            )
+        else:
+            display_image = self.scaled_current()
 
         self.tk_image = ImageTk.PhotoImage(
             display_image
@@ -928,78 +1104,91 @@ class FotoFlux:
         if self.current is not None:
             self._image_revision += 1
 
+            # References are enough: images are never modified in place.
             self.undo_stack.append({
-                "current": self.current.copy(),
-                "base_image": (
-                    self.base_image.copy()
-                    if self.base_image is not None else None
-                ),
-                "right_effect_base": (
-                    self.right_effect_base.copy()
-                    if self.right_effect_base is not None else None
-                ),
-                "sliders": (
-                    self.brightness.get(),
-                    self.contrast.get(),
-                    self.saturation.get(),
-                    self.sharpness.get(),
-                    self.blur.get(),
-                    self.temperature.get()
-                )
+                "current": self.current,
+                "right_effect_base": self.right_effect_base,
+                "sliders": self.get_adjustments()
             })
 
-            if len(self.undo_stack) > 20:
+            while len(self.undo_stack) > 1 and (
+                len(self.undo_stack) > MAX_UNDO_STEPS
+                or self.undo_memory() > MAX_UNDO_BYTES
+            ):
                 self.undo_stack.pop(0)
+
+    def undo_memory(self):
+        """Approximate size of the images held only for undo, in bytes."""
+        in_use = {
+            id(self.original), id(self.current), id(self.right_effect_base)
+        }
+        images = {}
+        for state in self.undo_stack:
+            for image in (state["current"], state["right_effect_base"]):
+                if image is not None and id(image) not in in_use:
+                    images[id(image)] = image
+
+        # Pillow stores both RGB and RGBA with four bytes per pixel.
+        return sum(
+            image.width * image.height * 4 for image in images.values()
+        )
 
     def undo(self):
 
-        if not self.undo_stack:
+        if self._busy or not self.undo_stack:
             return
 
         self.cancel_pending_preview()
         state = self.undo_stack.pop()
+        self._image_revision += 1
 
         self.current = state["current"]
-        self.base_image = state["base_image"]
         self.right_effect_base = state["right_effect_base"]
-        self.preview_image = None
 
-        self._updating_sliders = True
-        try:
-            self.brightness.set(state["sliders"][0])
-            self.contrast.set(state["sliders"][1])
-            self.saturation.set(state["sliders"][2])
-            self.sharpness.set(state["sliders"][3])
-            self.blur.set(state["sliders"][4])
-            self.temperature.set(state["sliders"][5])
-        finally:
-            self._updating_sliders = False
+        self.set_adjustments(state["sliders"])
 
-        self.update_live_preview()
+        self.refresh_view()
         self.status.config(text="Undo completed")
 
     # --------------------------------------------------
     # ADJUSTMENTS
     # --------------------------------------------------
 
-    def reset_slider_values(self):
+    def get_adjustments(self):
 
-        # Prevent slider callbacks while restoring their default values.
+        return (
+            self.brightness.get(),
+            self.contrast.get(),
+            self.saturation.get(),
+            self.sharpness.get(),
+            self.blur.get(),
+            self.temperature.get()
+        )
+
+    def set_adjustments(self, values):
+
+        # Prevent slider callbacks while changing the values.
         self._updating_sliders = True
         try:
-            self.brightness.set(1.0)
-            self.contrast.set(1.0)
-            self.saturation.set(1.0)
-            self.sharpness.set(1.0)
-            self.blur.set(0.0)
-            self.temperature.set(0.0)
+            for variable, value in zip(
+                (
+                    self.brightness, self.contrast, self.saturation,
+                    self.sharpness, self.blur, self.temperature
+                ),
+                values
+            ):
+                variable.set(value)
         finally:
             self._updating_sliders = False
+
+    def reset_slider_values(self):
+
+        self.set_adjustments(NEUTRAL_ADJUSTMENTS)
 
     def on_adjustment_change(self, value=None):
 
         """Schedule a lightweight, debounced live preview."""
-        if self._updating_sliders or self.current is None:
+        if self._updating_sliders or self._busy or self.current is None:
             return
 
         # Do not process every tiny mouse movement. Keep only the newest one.
@@ -1019,11 +1208,14 @@ class FotoFlux:
             return
 
         try:
-            # A small preview is enough while dragging; full resolution is
-            # retained in self.current and used when Apply Adjustments is pressed.
-            preview = self.current.copy()
-            preview.thumbnail((700, 700), Image.Resampling.BILINEAR)
-            self.preview_image = self.adjust_image(preview)
+            # Only the visible size is processed while dragging; self.current
+            # keeps the full resolution for Apply Adjustments and Save As.
+            preview = self.scaled_current()
+            self.preview_image = self.adjust_image(
+                preview,
+                self.get_adjustments(),
+                preview.width / self.current.width
+            )
             self.update_display()
             self.status.config(text="Live preview - press Apply Adjustments to commit")
         except Exception as error:
@@ -1040,54 +1232,37 @@ class FotoFlux:
                 pass
             self._preview_after_id = None
 
-    def adjust_image(self, image):
+    def adjust_image(self, image, settings, scale=1.0):
+        """Apply slider settings. Does not touch Tk, so threads may call it.
 
-        result = image.copy()
+        scale is the size of image relative to the full-resolution photo; it
+        keeps the blur in a reduced preview as strong as in the final result.
+        """
+        brightness, contrast, saturation, sharpness, blur, temp = settings
 
-        result = ImageEnhance.Brightness(
-            result
-        ).enhance(
-            self.brightness.get()
-        )
+        if tuple(settings) == NEUTRAL_ADJUSTMENTS:
+            return image
 
-        result = ImageEnhance.Contrast(
-            result
-        ).enhance(
-            self.contrast.get()
-        )
+        result, alpha = split_alpha(image)
 
-        result = ImageEnhance.Color(
-            result
-        ).enhance(
-            self.saturation.get()
-        )
+        for enhancer, value in (
+            (ImageEnhance.Brightness, brightness),
+            (ImageEnhance.Contrast, contrast),
+            (ImageEnhance.Color, saturation),
+            (ImageEnhance.Sharpness, sharpness)
+        ):
+            if value != 1.0:
+                result = enhancer(result).enhance(value)
 
-        result = ImageEnhance.Sharpness(
-            result
-        ).enhance(
-            self.sharpness.get()
-        )
-
-        blur_value = self.blur.get()
-
-        if blur_value > 0:
-
+        if blur > 0:
             result = result.filter(
-                ImageFilter.GaussianBlur(
-                    radius=blur_value
-                )
+                ImageFilter.GaussianBlur(radius=blur * scale)
             )
-
-        temp = self.temperature.get()
 
         if temp != 0:
+            result = self.apply_temperature(result, temp)
 
-            result = self.apply_temperature(
-                result,
-                temp
-            )
-
-        return result
+        return join_alpha(result, alpha)
 
     def apply_temperature(self, image, value):
 
@@ -1124,34 +1299,44 @@ class FotoFlux:
 
     def apply_adjustments(self):
 
-        if self.current is None:
+        if self.current is None or self._busy:
             return
 
-        self.cancel_pending_preview()
-        self.save_undo()
+        settings = self.get_adjustments()
 
-        self.current = self.adjust_image(self.current)
+        if settings == NEUTRAL_ADJUSTMENTS:
+            self.status.config(text="No adjustments to apply")
+            return
 
-        if self.right_effect_base is not None:
-            self.right_effect_base = self.adjust_image(
-                self.right_effect_base
+        current = self.current
+        effect_base = self.right_effect_base
+        self._image_revision += 1
+
+        def work():
+            return (
+                self.adjust_image(current, settings),
+                self.adjust_image(effect_base, settings)
+                if effect_base is not None else None
             )
 
-        self.base_image = self.current.copy()
+        def finish(result, error):
+            if error:
+                self.refresh_view()
+                self.status.config(text="Adjustments could not be applied")
+                messagebox.showerror("Adjustment Error", error)
+                return
 
-        self.preview_image = None
+            self.save_undo()
+            self.current, self.right_effect_base = result
+            self.reset_slider_values()
+            self.refresh_view()
+            self.status.config(text="Adjustments applied")
 
-        self.reset_slider_values()
-
-        self.update_display()
-
-        self.status.config(
-            text="Adjustments applied"
-        )
+        self.run_task("Applying adjustments... Please wait", work, finish)
 
     def reset_adjustments(self):
 
-        if self.current is None:
+        if self.current is None or self._busy:
             return
 
         self.cancel_pending_preview()
@@ -1174,6 +1359,9 @@ class FotoFlux:
             )
             return
 
+        if self._busy:
+            return
+
         self.cancel_pending_preview()
 
         if key == "Original":
@@ -1182,33 +1370,38 @@ class FotoFlux:
                 return
 
             self.save_undo()
-            self.current = self.right_effect_base.copy()
-            self.base_image = self.current.copy()
+            self.current = self.right_effect_base
             self.right_effect_base = None
-            self.preview_image = None
-            self.update_live_preview()
+            self.refresh_view()
             self.status.config(text="Right-panel effects removed")
             return
 
-        self.save_undo()
-        image = self.current.copy().convert("RGB")
+        source = self.current
+        self._image_revision += 1
 
-        try:
-            result = self.filter_engine(image, key)
+        def work():
+            image, alpha = split_alpha(source)
+            return join_alpha(
+                self.filter_engine(image, key).convert("RGB"), alpha
+            )
+
+        def finish(result, error):
+            if error:
+                self.refresh_view()
+                self.status.config(text="Filter could not be applied")
+                messagebox.showerror("Filter Error", error)
+                return
+
+            self.save_undo()
 
             if self.right_effect_base is None:
-                self.right_effect_base = self.current.copy()
+                self.right_effect_base = self.current
 
-            self.current = result.convert("RGB")
-            self.base_image = self.current.copy()
-            self.preview_image = None
-            self.update_live_preview()
+            self.current = result
+            self.refresh_view()
             self.status.config(text=f"Filter applied: {name}")
 
-        except Exception as error:
-            if self.undo_stack:
-                self.undo_stack.pop()
-            messagebox.showerror("Filter Error", str(error))
+        self.run_task(f"Applying filter: {name}...", work, finish)
 
     def filter_engine(self, image, key):
 
@@ -1317,7 +1510,21 @@ class FotoFlux:
 
         # VINTAGE AND FILM
 
-        if key in ("vintage", "vintage_warm", "retro70", "polaroid"):
+        if key == "vintage_warm":
+
+            image = ImageEnhance.Color(image).enhance(0.85)
+            image = ImageEnhance.Contrast(image).enhance(0.9)
+
+            return self.apply_temperature(image, 50)
+
+        if key == "vintage_cool":
+
+            image = ImageEnhance.Color(image).enhance(0.7)
+            image = ImageEnhance.Contrast(image).enhance(0.8)
+
+            return self.apply_temperature(image, -25)
+
+        if key in ("vintage", "retro70", "polaroid"):
 
             image = ImageEnhance.Color(image).enhance(0.75)
             image = ImageEnhance.Contrast(image).enhance(0.85)
@@ -1331,7 +1538,7 @@ class FotoFlux:
 
             return image
 
-        if key in ("vintage_cool", "cool_film", "winter"):
+        if key in ("cool_film", "winter"):
 
             image = self.apply_temperature(image, -30)
             image = ImageEnhance.Contrast(image).enhance(0.9)
@@ -1436,7 +1643,16 @@ class FotoFlux:
 
         # DREAMY AND SOFT
 
-        if key in ("dreamy", "soft_focus", "glow"):
+        if key == "soft_focus":
+
+            # Stronger diffusion than Dreamy, without brightening the photo.
+            return Image.blend(
+                image,
+                image.filter(ImageFilter.GaussianBlur(radius=6)),
+                0.5
+            )
+
+        if key in ("dreamy", "glow"):
 
             blurred = image.filter(
                 ImageFilter.GaussianBlur(
@@ -1503,10 +1719,15 @@ class FotoFlux:
 
         if key == "posterize":
 
-            return ImageOps.posterize(
-                image,
-                bits=4
-            )
+            # Four evenly spaced levels per channel. ImageOps.posterize with
+            # 4 bits keeps 16 levels, which is hardly visible on a photo.
+            levels = 4
+            table = [
+                round(round(x / 255 * (levels - 1)) * 255 / (levels - 1))
+                for x in range(256)
+            ]
+
+            return image.point(table * 3)
 
         if key == "hdr":
 
@@ -1528,18 +1749,17 @@ class FotoFlux:
             messagebox.showinfo("FotoFlux", "Please open an image first.")
             return
 
-        if self._selective_busy:
+        if self._selective_busy or self._busy:
             return
 
-        self.cancel_pending_preview()
-        self.preview_image = None
-        source = self.current.copy().convert("RGB")
+        source, alpha = split_alpha(self.current)
         revision = self._image_revision
         radius = float(self.selective_blur_strength.get())
         self._selective_busy = True
         self.foreground_blur_button.configure(state="disabled")
         self.background_blur_button.configure(state="disabled")
         self.status.config(text="AI is detecting the main subject... Please wait")
+        outcome = {}
 
         def worker():
             try:
@@ -1568,17 +1788,26 @@ class FotoFlux:
                     blend_mask = ImageOps.invert(mask)
                 else:
                     blend_mask = mask
-                result = Image.composite(blurred, source, blend_mask)
-                self.root.after(0, lambda: self._finish_selective_blur(
-                    result, target, revision, None
-                ))
+                result = join_alpha(
+                    Image.composite(blurred, source, blend_mask), alpha
+                )
+                outcome["result"] = result
             except Exception as error:
-                error_text = str(error)
-                self.root.after(0, lambda msg=error_text: self._finish_selective_blur(
-                    None, target, revision, msg
-                ))
+                outcome["error"] = str(error) or type(error).__name__
 
-        threading.Thread(target=worker, daemon=True).start()
+        thread = threading.Thread(target=worker, daemon=True)
+        thread.start()
+
+        # Tk is only used from the main thread.
+        def poll():
+            if thread.is_alive():
+                self.root.after(50, poll)
+                return
+            self._finish_selective_blur(
+                outcome.get("result"), target, revision, outcome.get("error")
+            )
+
+        self.root.after(50, poll)
 
     def _finish_selective_blur(self, result, target, revision, error):
         self._selective_busy = False
@@ -1609,12 +1838,10 @@ class FotoFlux:
         self.save_undo()
 
         if self.right_effect_base is None:
-            self.right_effect_base = self.current.copy()
+            self.right_effect_base = self.current
 
-        self.current = result.convert("RGB")
-        self.base_image = self.current.copy()
-        self.preview_image = None
-        self.update_live_preview()
+        self.current = result
+        self.refresh_view()
         label = "Background Blur" if target == "background" else "Foreground Blur"
         self.status.config(text=f"{label} applied successfully")
 
@@ -1624,9 +1851,10 @@ class FotoFlux:
 
     def rotate(self, angle):
 
-        if self.current is None:
+        if self.current is None or self._busy:
             return
 
+        self.cancel_pending_preview()
         self.save_undo()
 
         self.current = self.current.rotate(angle, expand=True)
@@ -1636,15 +1864,14 @@ class FotoFlux:
                 angle, expand=True
             )
 
-        self.base_image = self.current.copy()
-        self.preview_image = None
-        self.update_live_preview()
+        self.refresh_view()
 
     def flip_horizontal(self):
 
-        if self.current is None:
+        if self.current is None or self._busy:
             return
 
+        self.cancel_pending_preview()
         self.save_undo()
 
         self.current = ImageOps.mirror(self.current)
@@ -1654,15 +1881,14 @@ class FotoFlux:
                 self.right_effect_base
             )
 
-        self.base_image = self.current.copy()
-        self.preview_image = None
-        self.update_live_preview()
+        self.refresh_view()
 
     def flip_vertical(self):
 
-        if self.current is None:
+        if self.current is None or self._busy:
             return
 
+        self.cancel_pending_preview()
         self.save_undo()
 
         self.current = ImageOps.flip(self.current)
@@ -1672,9 +1898,7 @@ class FotoFlux:
                 self.right_effect_base
             )
 
-        self.base_image = self.current.copy()
-        self.preview_image = None
-        self.update_live_preview()
+        self.refresh_view()
 
     # --------------------------------------------------
     # RESET
@@ -1682,14 +1906,13 @@ class FotoFlux:
 
     def reset_image(self):
 
-        if self.original is None:
+        if self.original is None or self._busy:
             return
 
+        self.cancel_pending_preview()
         self.save_undo()
 
-        self.current = self.original.copy()
-
-        self.base_image = self.current.copy()
+        self.current = self.original
         self.right_effect_base = None
 
         self.preview_image = None
@@ -1715,6 +1938,9 @@ class FotoFlux:
             )
             return
 
+        if self._busy:
+            return
+
         path = filedialog.asksaveasfilename(
             title="Save Image",
             defaultextension=".jpg",
@@ -1730,45 +1956,78 @@ class FotoFlux:
         if not path:
             return
 
+        # Uncommitted slider values are visible, so they are saved as well.
+        current = self.current
+        settings = self.get_adjustments()
+
+        def work():
+            self.write_image(self.adjust_image(current, settings), path)
+
+        def finish(result, error):
+            self.refresh_view()
+
+            if error:
+                self.status.config(text="Image could not be saved")
+                messagebox.showerror("Save Error", error)
+                return
+
+            self.status.config(text=f"Saved: {os.path.basename(path)}")
+            messagebox.showinfo("FotoFlux", "Image successfully saved.")
+
+        self.run_task("Saving image... Please wait", work, finish)
+
+    def write_image(self, image, path):
+
+        extension = os.path.splitext(path)[1].lower()
+        options = {}
+
+        if extension in (".jpg", ".jpeg", ".bmp") and image.mode == "RGBA":
+            # These formats have no transparency: use a white background.
+            background = Image.new("RGB", image.size, "white")
+            background.paste(image, mask=image.getchannel("A"))
+            image = background
+
+        if extension in (".jpg", ".jpeg", ".webp"):
+            options["quality"] = 95
+
+        if extension != ".bmp":
+            if self.icc_profile:
+                options["icc_profile"] = self.icc_profile
+
+            exif = self.build_exif(image.size)
+            if exif:
+                options["exif"] = exif
+
+        image.save(path, **options)
+
+    def build_exif(self, size):
+        """EXIF of the opened photo, corrected for the edited image."""
+        if not self.exif:
+            return None
+
         try:
+            exif = Image.Exif()
+            exif.load(self.exif.tobytes())
 
-            image = self.current.copy()
+            for tag in EXIF_STORAGE_TAGS:
+                if tag in exif:
+                    del exif[tag]
 
-            if path.lower().endswith((".jpg", ".jpeg")):
+            details = exif.get_ifd(0x8769)
+            if 0xA002 in details:
+                details[0xA002], details[0xA003] = size
 
-                image = image.convert("RGB")
+            # The embedded thumbnail would still show the unedited photo.
+            exif.get_ifd(1).clear()
 
-                image.save(
-                    path,
-                    quality=95
-                )
+            data = exif.tobytes()
+        except Exception:
+            # Damaged metadata must never prevent saving the photo.
+            return None
 
-            elif path.lower().endswith(".webp"):
+        # JPEG cannot hold a larger EXIF block.
+        return data if len(data) <= 65533 else None
 
-                image.save(
-                    path,
-                    quality=95
-                )
-
-            else:
-
-                image.save(path)
-
-            self.status.config(
-                text=f"Saved: {os.path.basename(path)}"
-            )
-
-            messagebox.showinfo(
-                "FotoFlux",
-                "Image successfully saved."
-            )
-
-        except Exception as error:
-
-            messagebox.showerror(
-                "Save Error",
-                str(error)
-            )
 
 # ------------------------------------------------------
 # APPLICATION START
@@ -1776,7 +2035,8 @@ class FotoFlux:
 
 if __name__ == "__main__":
 
-    root = tk.Tk()
+    # Tk turns this into "Fotoflux", the StartupWMClass in fotoflux.desktop.
+    root = tk.Tk(className="FotoFlux")
 
     app = FotoFlux(root)
 

@@ -8,4 +8,4 @@ Exec=fotoflux
 Icon=fotoflux
 Terminal=false
 Categories=Graphics;Photography;
-StartupWMClass=FotoFlux
+StartupWMClass=Fotoflux

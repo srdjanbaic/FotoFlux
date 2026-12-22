@@ -10,6 +10,7 @@
 - Image rotation
 - Horizontal and Vertical flipping
 - Undo and Reset
+- Keeps EXIF data, color profile and transparency (where the format supports them)
 
 ### Filters
 - 50 built-in image filters
@@ -27,6 +28,7 @@
 ### Interface
 - Scrollable editing controls
 - Live image preview
+- Keyboard shortcuts: Ctrl+O (open), Ctrl+S (save as), Ctrl+Z (undo)
 - Simple desktop interface
 - Designed for Linux desktop environments
 
@@ -46,7 +48,7 @@ https://github.com/srdjanbaic/FotoFlux/releases
 
 Install it using:
 
-    sudo apt install ./fotoflux_1.0.1_amd64.deb
+    sudo apt install ./fotoflux_1.0.2_amd64.deb
 
 Launch FotoFlux from your desktop application menu or run:
 
