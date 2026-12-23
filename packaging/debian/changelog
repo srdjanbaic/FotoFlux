@@ -1,3 +1,18 @@
+fotoflux (1.1.0) stable; urgency=medium
+
+  * Crop with free or fixed proportions, and Resize.
+  * Zoom, move the view, and compare with the original photo.
+  * Redo, and a warning before unsaved changes are discarded.
+  * Adjustable filter strength.
+  * AI: remove the background, or replace it with a color, a picture or
+    a black and white version of itself.
+  * AI blur without a glow around the subject; its strength no longer
+    depends on the photo size.
+  * AI tools start much faster and the package is smaller.
+  * Open photos from the file manager.
+
+ -- FotoFlux Team <srdjan.baic@outlook.com>  Wed, 23 Dec 2026 02:30:00 +0100
+
 fotoflux (1.0.2) stable; urgency=medium
 
   * Show the new image when opening one after a filter was used.

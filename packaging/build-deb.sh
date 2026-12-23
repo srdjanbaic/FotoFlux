@@ -76,7 +76,8 @@ SITE=$("$WORK/venv/bin/python" -c 'import sysconfig; print(sysconfig.get_path("p
     cd "$SITE"
     find . -type f \( -iname 'LICEN[CS]E*' -o -iname 'COPYING*' \) \
         ! -name '*.py' ! -name '*.pyc' ! -path './pip*' ! -path './pyinstaller*' \
-        ! -path './PyInstaller*' ! -path './altgraph*' \
+        ! -path './PyInstaller*' ! -path './altgraph*' ! -path './numba*' \
+        ! -path './llvmlite*' ! -path './pymatting*' \
         -exec cp --parents -t "$DOC" {} +
 )
 mkdir "$WORK/licenses"

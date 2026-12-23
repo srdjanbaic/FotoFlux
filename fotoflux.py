@@ -2,8 +2,11 @@
 # -*- coding: utf-8 -*-
 
 import tkinter as tk
-from tkinter import ttk, filedialog, messagebox
-from PIL import Image, ImageTk, ImageEnhance, ImageFilter, ImageOps
+from tkinter import ttk, colorchooser, filedialog, messagebox
+from PIL import (
+    Image, ImageChops, ImageDraw, ImageEnhance, ImageFilter, ImageOps,
+    ImageStat, ImageTk
+)
 
 import os
 import shutil
@@ -11,10 +14,11 @@ import subprocess
 import sys
 import threading
 import time
+from types import ModuleType
 
 
 APP_NAME = "FotoFlux"
-VERSION = "1.0.2"
+VERSION = "1.1.0"
 
 OPEN_EXTENSIONS = (
     "jpg", "jpeg", "png", "webp", "bmp", "tif", "tiff", "gif"
@@ -24,6 +28,15 @@ SAVE_EXTENSIONS = ("jpg", "jpeg", "png", "webp", "tif", "tiff", "bmp")
 # Undo keeps at most this many steps and roughly this much image data.
 MAX_UNDO_STEPS = 20
 MAX_UNDO_BYTES = 1024 * 1024 * 1024
+
+MAX_ZOOM = 8.0
+MAX_PIXELS = 200_000_000
+
+CROP_RATIOS = {
+    "Free": None, "Original": "original", "1:1": 1.0,
+    "4:3": 4 / 3, "3:2": 3 / 2, "16:9": 16 / 9,
+    "3:4": 3 / 4, "2:3": 2 / 3, "9:16": 9 / 16
+}
 
 # (brightness, contrast, saturation, sharpness, blur, temperature)
 NEUTRAL_ADJUSTMENTS = (1.0, 1.0, 1.0, 1.0, 0.0, 0.0)
@@ -73,6 +86,73 @@ def join_alpha(image, alpha):
     return image
 
 
+def skip_unused_matting():
+    """Let rembg load without PyMatting and Numba.
+
+    FotoFlux only asks rembg for the mask and never uses its alpha matting,
+    but importing it takes up to a minute the first time and adds about
+    180 MB to the package.
+    """
+    for name in (
+        "pymatting", "pymatting.alpha", "pymatting.alpha.estimate_alpha_cf",
+        "pymatting.foreground", "pymatting.foreground.estimate_foreground_ml",
+        "pymatting.util", "pymatting.util.util"
+    ):
+        if name not in sys.modules:
+            module = ModuleType(name)
+            module.__getattr__ = lambda attribute: None
+            sys.modules[name] = module
+
+
+def contrast_level(image):
+    """Average brightness, the fixed point of the Contrast adjustment."""
+    return ImageStat.Stat(image.convert("L")).mean[0]
+
+
+def blur_masked(image, mask, radius):
+    """Blur only the area that is white in mask.
+
+    The colors outside of it do not bleed in, so a blurred background gets no
+    glow around the subject. Needs numpy and SciPy, which rembg installs.
+    """
+    import numpy as np
+    from scipy.ndimage import gaussian_filter
+
+    # A strong blur has no fine detail and can be calculated on a small copy.
+    factor = max(1.0, radius / 4.0)
+    size = (
+        max(1, round(image.width / factor)),
+        max(1, round(image.height / factor))
+    )
+    # Leave out the soft edge of the mask: its colors are mixed.
+    solid = mask.point(lambda x: max(0, x - 128) * 2)
+    weight = np.asarray(
+        solid.resize(size, Image.Resampling.BOX), dtype=np.float32
+    ) / 255.0
+    small = np.asarray(
+        image.resize(size, Image.Resampling.BOX), dtype=np.float32
+    )
+    sigma = radius / factor
+    total = gaussian_filter(weight, sigma)
+    result = small.copy()
+    usable = total > 1e-3
+
+    for channel in range(3):
+        blurred = gaussian_filter(small[..., channel] * weight, sigma)
+        result[..., channel][usable] = blurred[usable] / total[usable]
+
+    return Image.fromarray(
+        result.clip(0, 255).astype(np.uint8)
+    ).resize(image.size, Image.Resampling.BICUBIC)
+
+
+def cut_out(image, mask):
+    """Return the RGB image with clean subject colors along the mask edge."""
+    radius = max(3.0, min(image.size) / 200.0)
+    edge = mask.point(lambda x: 0 if x > 245 else 255)
+    return Image.composite(blur_masked(image, mask, radius), image, edge)
+
+
 class FotoFlux:
 
     def __init__(self, root):
@@ -88,6 +168,8 @@ class FotoFlux:
         self.exif = None
         self.icc_profile = None
         self.undo_stack = []
+        self.redo_stack = []
+        self.saved_state = None
         self.image_path = None
         self._updating_sliders = False
         self._preview_after_id = None
@@ -97,6 +179,23 @@ class FotoFlux:
         self._image_revision = 0
         self._busy = False
         self._scaled_cache = None
+        self._contrast_cache = None
+        self._mask_cache = None
+        self._last_filter = None
+        self._strength_after_id = None
+        self.filter_strength = tk.DoubleVar(value=100.0)
+
+        # View: zoom None fits the image into the window.
+        self.zoom = None
+        self.view_center = (0.5, 0.5)
+        self.view = (1.0, 0.0, 0.0)
+        self._comparing = False
+        self._drag = None
+
+        # Crop rectangle in image pixels, or None when not cropping.
+        self.crop_box = None
+        self.crop_image = None
+        self.crop_ratio = tk.StringVar(value="Free")
         self._sliders = []
 
         self.brightness = tk.DoubleVar(value=1.0)
@@ -168,6 +267,7 @@ class FotoFlux:
 
         self.build_interface()
         self.update_display()
+        self.root.protocol("WM_DELETE_WINDOW", self.close)
 
     # --------------------------------------------------
     # INTERFACE
@@ -478,65 +578,39 @@ class FotoFlux:
             pady=5
         )
 
-        ttk.Button(
-            controls,
-            text="Rotate Left",
-            command=lambda: self.rotate(90)
-        ).pack(
-            fill=tk.X,
-            padx=12,
-            pady=(15, 5)
+        def button_row(items, top=3):
+            row = tk.Frame(controls, bg="#242838")
+            row.pack(fill=tk.X, padx=12, pady=(top, 3))
+            for column, (text, command) in enumerate(items):
+                row.columnconfigure(column, weight=1, uniform="row")
+                ttk.Button(
+                    row, text=text, command=command, style="Small.TButton"
+                ).grid(
+                    row=0, column=column, sticky="ew",
+                    padx=(0 if column == 0 else 3, 0)
+                )
+
+        style.configure(
+            "Small.TButton", padding=(2, 7), width=1, font=("Sans", 8)
         )
 
-        ttk.Button(
-            controls,
-            text="Rotate Right",
-            command=lambda: self.rotate(-90)
-        ).pack(
-            fill=tk.X,
-            padx=12,
-            pady=5
-        )
-
-        ttk.Button(
-            controls,
-            text="Flip Horizontal",
-            command=self.flip_horizontal
-        ).pack(
-            fill=tk.X,
-            padx=12,
-            pady=5
-        )
-
-        ttk.Button(
-            controls,
-            text="Flip Vertical",
-            command=self.flip_vertical
-        ).pack(
-            fill=tk.X,
-            padx=12,
-            pady=5
-        )
-
-        ttk.Button(
-            controls,
-            text="Undo",
-            command=self.undo
-        ).pack(
-            fill=tk.X,
-            padx=12,
-            pady=(15, 5)
-        )
-
-        ttk.Button(
-            controls,
-            text="Reset Image",
-            command=self.reset_image
-        ).pack(
-            fill=tk.X,
-            padx=12,
-            pady=5
-        )
+        button_row((
+            ("Crop", self.start_crop),
+            ("Resize", self.resize_dialog)
+        ), top=14)
+        button_row((
+            ("Rotate Left", lambda: self.rotate(90)),
+            ("Rotate Right", lambda: self.rotate(-90))
+        ))
+        button_row((
+            ("Flip Horizontal", self.flip_horizontal),
+            ("Flip Vertical", self.flip_vertical)
+        ))
+        button_row((
+            ("Undo", self.undo),
+            ("Redo", self.redo)
+        ), top=14)
+        button_row((("Reset Image", self.reset_image),))
 
         # CENTER IMAGE VIEW
 
@@ -550,6 +624,71 @@ class FotoFlux:
             fill=tk.BOTH,
             expand=True
         )
+
+        # The bar below the image: zoom, or the crop options while cropping.
+        view_bar = tk.Frame(center, bg="#1d2030", height=44)
+        view_bar.pack(side=tk.BOTTOM, fill=tk.X)
+        view_bar.pack_propagate(False)
+
+        style.configure(
+            "TCombobox", fieldbackground="#1b2030", background="#343a50",
+            foreground="#eef0ff", arrowcolor="#c7cbea", padding=4
+        )
+        style.map(
+            "TCombobox",
+            fieldbackground=[("readonly", "#1b2030")],
+            foreground=[("readonly", "#eef0ff")],
+            selectbackground=[("readonly", "#1b2030")],
+            selectforeground=[("readonly", "#eef0ff")]
+        )
+        for option, value in (
+            ("background", "#1b2030"), ("foreground", "#eef0ff"),
+            ("selectBackground", "#6558d3"), ("selectForeground", "#ffffff")
+        ):
+            self.root.option_add(f"*TCombobox*Listbox.{option}", value, 80)
+
+        def bar_button(parent, text, command, width=None, **options):
+            button = ttk.Button(
+                parent, text=text, command=command, width=width, **options
+            )
+            button.pack(side=tk.LEFT, padx=3, pady=6)
+            return button
+
+        self.zoom_bar = tk.Frame(view_bar, bg="#1d2030")
+        self.zoom_bar.pack()
+        style.configure("Bar.TButton", padding=(6, 5))
+        bar_button(self.zoom_bar, "−", lambda: self.zoom_by(1 / 1.25), 3,
+                   style="Bar.TButton")
+        self.zoom_label = tk.Label(
+            self.zoom_bar, text="", width=6, bg="#1d2030", fg="#eef0ff",
+            font=("Sans", 9)
+        )
+        self.zoom_label.pack(side=tk.LEFT)
+        bar_button(self.zoom_bar, "+", lambda: self.zoom_by(1.25), 3,
+                   style="Bar.TButton")
+        bar_button(self.zoom_bar, "Fit", self.zoom_fit, 5, style="Bar.TButton")
+        bar_button(self.zoom_bar, "100%", lambda: self.zoom_to(1.0), 6,
+                   style="Bar.TButton")
+        compare = bar_button(self.zoom_bar, "Hold to compare", None,
+                             style="Bar.TButton")
+        compare.bind("<ButtonPress-1>", lambda e: self.compare(True))
+        compare.bind("<ButtonRelease-1>", lambda e: self.compare(False))
+
+        self.crop_bar = tk.Frame(view_bar, bg="#1d2030")
+        ratio = ttk.Combobox(
+            self.crop_bar, textvariable=self.crop_ratio, state="readonly",
+            values=list(CROP_RATIOS), width=9
+        )
+        ratio.pack(side=tk.LEFT, padx=3)
+        ratio.bind("<<ComboboxSelected>>", self.on_crop_ratio)
+        self.crop_label = tk.Label(
+            self.crop_bar, text="", width=15, bg="#1d2030", fg="#eef0ff",
+            font=("Sans", 9)
+        )
+        self.crop_label.pack(side=tk.LEFT)
+        bar_button(self.crop_bar, "Cancel", self.end_crop, style="Bar.TButton")
+        bar_button(self.crop_bar, "Apply Crop", self.apply_crop,
+                   style="Primary.TButton").configure(padding=(8, 5))
 
         self.canvas = tk.Canvas(
             center,
@@ -568,6 +707,12 @@ class FotoFlux:
             "<Configure>",
             self.on_canvas_resize
         )
+
+        self.canvas.bind("<ButtonPress-1>", self.on_canvas_press)
+        self.canvas.bind("<B1-Motion>", self.on_canvas_drag)
+        self.canvas.bind("<ButtonRelease-1>", self.on_canvas_release)
+        self.canvas.bind("<Double-Button-1>", self.on_canvas_double)
+        self.canvas.bind("<Motion>", self.on_canvas_motion)
 
         # RIGHT FILTER PANEL
 
@@ -633,16 +778,18 @@ class FotoFlux:
             pady=(0, 8)
         )
 
-        # AI-powered selective blur controls
+        self.create_strength_slider(right)
+
+        # AI-powered controls
         tk.Label(
-            right, text="SELECTIVE BLUR", font=("Sans", 9, "bold"),
+            right, text="AI BACKGROUND TOOLS", font=("Sans", 9, "bold"),
             bg="#242838", fg="#ffffff"
         ).pack(anchor=tk.W, padx=12, pady=(3, 5))
 
         strength_frame = tk.Frame(right, bg="#242838")
         strength_frame.pack(fill=tk.X, padx=10, pady=(0, 4))
         tk.Label(
-            strength_frame, text="Strength", bg="#242838", fg="#c7cbea",
+            strength_frame, text="Blur strength", bg="#242838", fg="#c7cbea",
             font=("Sans", 8)
         ).pack(anchor=tk.W)
         tk.Scale(
@@ -653,17 +800,53 @@ class FotoFlux:
             sliderlength=16, width=10, bd=0, font=("Sans", 8)
         ).pack(fill=tk.X)
 
-        self.foreground_blur_button = ttk.Button(
-            right, text="Foreground Blur",
-            command=lambda: self.apply_selective_blur("foreground")
-        )
-        self.foreground_blur_button.pack(fill=tk.X, padx=10, pady=2)
+        blur_row = tk.Frame(right, bg="#242838")
+        blur_row.pack(fill=tk.X, padx=10, pady=2)
+        blur_row.columnconfigure((0, 1), weight=1, uniform="blur")
 
         self.background_blur_button = ttk.Button(
-            right, text="Background Blur", style="Primary.TButton",
-            command=lambda: self.apply_selective_blur("background")
+            blur_row, text="Blur Background", style="Small.TButton",
+            command=lambda: self.apply_ai("background")
         )
-        self.background_blur_button.pack(fill=tk.X, padx=10, pady=(2, 8))
+        self.background_blur_button.grid(row=0, column=0, sticky="ew")
+
+        self.foreground_blur_button = ttk.Button(
+            blur_row, text="Blur Subject", style="Small.TButton",
+            command=lambda: self.apply_ai("foreground")
+        )
+        self.foreground_blur_button.grid(
+            row=0, column=1, sticky="ew", padx=(3, 0)
+        )
+
+        style.configure(
+            "TMenubutton", padding=(10, 7), background="#6558d3",
+            foreground="#ffffff", arrowcolor="#ffffff", borderwidth=0,
+            font=("Sans", 9, "bold")
+        )
+        style.map(
+            "TMenubutton",
+            background=[("disabled", "#343a50"), ("active", "#796cf0")],
+            foreground=[("disabled", "#737b94")]
+        )
+        self.background_menu_button = ttk.Menubutton(
+            right, text="Change Background"
+        )
+        self.background_menu_button.pack(fill=tk.X, padx=10, pady=(2, 8))
+        menu = tk.Menu(
+            self.background_menu_button, tearoff=False,
+            bg="#242838", fg="#eef0ff", activebackground="#6558d3",
+            activeforeground="#ffffff", bd=0, font=("Sans", 10)
+        )
+        menu.add_command(
+            label="Remove (transparent)",
+            command=lambda: self.apply_ai("remove")
+        )
+        menu.add_command(
+            label="Black & White", command=lambda: self.apply_ai("mono")
+        )
+        menu.add_command(label="Solid Color...", command=self.background_color)
+        menu.add_command(label="Picture...", command=self.background_picture)
+        self.background_menu_button.configure(menu=menu)
 
         style.configure(
             "Original.TButton",
@@ -763,13 +946,32 @@ class FotoFlux:
         for key, command in (
             ("o", self.open_image),
             ("s", self.save_image),
-            ("z", self.undo)
+            ("z", self.undo),
+            ("y", self.redo)
         ):
             for symbol in (key, key.upper()):
                 self.root.bind(
                     f"<Control-{symbol}>",
                     lambda event, run=command: self.run_shortcut(run)
                 )
+
+        for sequence, command in (
+            ("<Control-Shift-Z>", self.redo),
+            ("<Control-Shift-z>", self.redo),
+            ("<Control-plus>", lambda: self.zoom_by(1.25)),
+            ("<Control-equal>", lambda: self.zoom_by(1.25)),
+            ("<Control-KP_Add>", lambda: self.zoom_by(1.25)),
+            ("<Control-minus>", lambda: self.zoom_by(1 / 1.25)),
+            ("<Control-KP_Subtract>", lambda: self.zoom_by(1 / 1.25)),
+            ("<Control-0>", self.zoom_fit),
+            ("<Control-1>", lambda: self.zoom_to(1.0)),
+            ("<Return>", self.apply_crop),
+            ("<KP_Enter>", self.apply_crop),
+            ("<Escape>", self.end_crop)
+        ):
+            self.root.bind(
+                sequence, lambda event, run=command: self.run_shortcut(run)
+            )
 
         # BOTTOM BAR
 
@@ -814,6 +1016,14 @@ class FotoFlux:
             return
 
         while widget is not None:
+            if widget is self.canvas:
+                up = event.num == 4 or event.delta > 0
+                self.zoom_by(
+                    1.25 if up else 1 / 1.25,
+                    event.x_root - self.canvas.winfo_rootx(),
+                    event.y_root - self.canvas.winfo_rooty()
+                )
+                return
             if widget in (self.left_canvas, self.filter_canvas):
                 break
             widget = widget.master
@@ -925,6 +1135,25 @@ class FotoFlux:
             fill=tk.X
         )
 
+        self._sliders.append(slider)
+
+    def create_strength_slider(self, parent):
+
+        frame = tk.Frame(parent, bg="#242838")
+        frame.pack(fill=tk.X, padx=10, pady=(0, 6))
+        tk.Label(
+            frame, text="Filter strength (%)", bg="#242838", fg="#c7cbea",
+            font=("Sans", 8)
+        ).pack(anchor=tk.W)
+        slider = tk.Scale(
+            frame, variable=self.filter_strength,
+            from_=0, to=100, resolution=5, orient=tk.HORIZONTAL,
+            bg="#242838", fg="#eef0ff", highlightthickness=0,
+            troughcolor="#3b4052", activebackground="#9a8cff",
+            sliderlength=16, width=10, bd=0, font=("Sans", 8),
+            command=self.on_strength_change
+        )
+        slider.pack(fill=tk.X)
         self._sliders.append(slider)
 
     # --------------------------------------------------
@@ -1082,13 +1311,37 @@ class FotoFlux:
 
     def open_image(self):
 
-        if self._busy:
+        if self._busy or not self.confirm_discard():
             return
 
         path = self.ask_path("Open Image", OPEN_EXTENSIONS)
 
-        if not path:
-            return
+        if path:
+            self.open_path(path)
+
+    def is_modified(self):
+
+        if self.current is None:
+            return False
+        image, settings = self.saved_state
+        return (
+            self.current is not image or self.get_adjustments() != settings
+        )
+
+    def confirm_discard(self):
+
+        return not self.is_modified() or messagebox.askyesno(
+            "FotoFlux",
+            "The image has unsaved changes. Discard them?",
+            icon="warning", default="no"
+        )
+
+    def close(self):
+
+        if self.confirm_discard():
+            self.root.destroy()
+
+    def open_path(self, path):
 
         try:
 
@@ -1107,8 +1360,13 @@ class FotoFlux:
             self._image_revision += 1
 
             self.undo_stack.clear()
+            self.redo_stack.clear()
+            self._last_filter = None
+            self._mask_cache = None
+            self.zoom = None
 
             self.reset_slider_values()
+            self.saved_state = (image, NEUTRAL_ADJUSTMENTS)
 
             self.status.config(
                 text=f"Opened: {os.path.basename(path)}"
@@ -1152,35 +1410,84 @@ class FotoFlux:
     # DISPLAY
     # --------------------------------------------------
 
-    def display_size(self):
+    def fit_zoom(self, image=None):
+
+        image = image or self.current
+        return min(
+            1.0,
+            max(1, self.canvas.winfo_width() - 40) / image.width,
+            max(1, self.canvas.winfo_height() - 40) / image.height
+        )
+
+    def visible_region(self, image, zoom):
+        """Return (box in image pixels, size on screen, position on screen)."""
+        box, size, position = [], [], []
+
+        for length, window, center in (
+            (image.width, self.canvas.winfo_width(), self.view_center[0]),
+            (image.height, self.canvas.winfo_height(), self.view_center[1])
+        ):
+            full = length * zoom
+            if full <= window:
+                offset = (window - full) / 2
+            else:
+                offset = min(0, max(
+                    window - full, window / 2 - center * full
+                ))
+            # Whole screen pixels keep the 100% view perfectly sharp.
+            offset = round(offset)
+            start = max(0.0, -offset / zoom)
+            end = min(float(length), (window - offset) / zoom)
+            box.append((start, end))
+            size.append(max(1, round((end - start) * zoom)))
+            position.append(offset)
 
         return (
-            max(1, self.canvas.winfo_width() - 40),
-            max(1, self.canvas.winfo_height() - 40)
+            (box[0][0], box[1][0], box[0][1], box[1][1]),
+            tuple(size), tuple(position)
         )
 
     def scaled_current(self):
-        """The current image reduced to the visible area (cached)."""
-        size = self.display_size()
+        """The visible part of the current image at screen size (cached)."""
+        zoom = self.zoom or self.fit_zoom()
+        box, size, position = self.visible_region(self.current, zoom)
+        self.view = (zoom, *position)
         cache = self._scaled_cache
 
-        if cache is None or cache[0] is not self.current or cache[1] != size:
-            scaled = self.current.copy()
-            scaled.thumbnail(
-                size, Image.Resampling.LANCZOS, reducing_gap=2.0
+        if cache is None or cache[0] is not self.current or cache[1] != (
+            box, size
+        ):
+            cache = self._scaled_cache = (
+                self.current, (box, size),
+                self.scale_region(self.current, box, size, zoom)
             )
-            cache = self._scaled_cache = (self.current, size, scaled)
 
         return cache[2]
 
+    def scale_region(self, image, box, size, zoom):
+
+        return image.resize(
+            size,
+            Image.Resampling.NEAREST if zoom >= 3
+            else Image.Resampling.LANCZOS,
+            box=box, reducing_gap=2.0
+        )
+
     def on_canvas_resize(self, event=None):
 
-        if self.preview_image is not None and not self._busy:
-            self.on_adjustment_change()
-        self.update_display()
+        if self._busy:
+            self.update_display()
+        else:
+            self.refresh_view()
 
     def refresh_view(self):
         """Show the current image, with any uncommitted slider values."""
+        if self.current is None:
+            return
+
+        if self.crop_box is not None and self.current is not self.crop_image:
+            self.end_crop(refresh=False)
+
         if self.get_adjustments() == NEUTRAL_ADJUSTMENTS:
             self.preview_image = None
             self.update_display()
@@ -1198,42 +1505,543 @@ class FotoFlux:
         if canvas_width < 10 or canvas_height < 10:
             return
 
-        if self.preview_image is not None:
-            display_image = self.preview_image.copy()
-            display_image.thumbnail(
-                self.display_size(), Image.Resampling.LANCZOS
+        if self._comparing:
+            # Same place and size when possible, otherwise the whole image.
+            same_size = self.original.size == self.current.size
+            zoom = (self.zoom if same_size else None) or self.fit_zoom(
+                self.original
             )
+            box, size, position = self.visible_region(self.original, zoom)
+            shown = self.scale_region(self.original, box, size, zoom)
         else:
-            display_image = self.scaled_current()
+            shown = self.scaled_current()
+            zoom, *position = self.view
+            if (
+                self.preview_image is not None
+                and self.preview_image.size == shown.size
+            ):
+                shown = self.preview_image
 
-        self.tk_image = ImageTk.PhotoImage(
-            display_image
-        )
+        if shown.mode == "RGBA":
+            shown = self.on_checkerboard(shown)
 
+        self.tk_image = ImageTk.PhotoImage(shown)
         self.canvas.delete("all")
-
         self.canvas.create_image(
-            canvas_width // 2,
-            canvas_height // 2,
+            max(0, round(position[0])),
+            max(0, round(position[1])),
             image=self.tk_image,
-            anchor=tk.CENTER
+            anchor=tk.NW
         )
+        self.zoom_label.config(text=f"{zoom * 100:.0f}%")
+        self.draw_crop()
+
+    def on_checkerboard(self, image):
+        """Make transparency visible."""
+        tile = Image.new("RGB", (256, 256), "#d8d8d8")
+        draw = ImageDraw.Draw(tile)
+        for y in range(0, 256, 16):
+            for x in range(y % 32, 256, 32):
+                draw.rectangle((x, y, x + 15, y + 15), fill="#f4f4f4")
+
+        board = Image.new("RGB", image.size)
+        for y in range(0, image.height, 256):
+            for x in range(0, image.width, 256):
+                board.paste(tile, (x, y))
+        board.paste(image, mask=image.getchannel("A"))
+        return board
+
+    # --------------------------------------------------
+    # ZOOM, MOVING THE VIEW AND COMPARING
+    # --------------------------------------------------
+
+    def zoom_by(self, factor, x=None, y=None):
+
+        if self.current is not None:
+            self.zoom_to(
+                (self.zoom or self.fit_zoom()) * factor, x, y
+            )
+
+    def zoom_to(self, zoom, x=None, y=None):
+        """Zoom and keep the image point at canvas position x, y in place."""
+        if self.current is None or self._busy or self.crop_box is not None:
+            return
+
+        width = self.canvas.winfo_width()
+        height = self.canvas.winfo_height()
+        x = width / 2 if x is None else x
+        y = height / 2 if y is None else y
+        old, left, top = self.view
+        zoom = min(MAX_ZOOM, zoom)
+
+        if zoom <= self.fit_zoom() * 1.001:
+            self.zoom_fit()
+            return
+
+        # Image point below the pointer, then the new middle of the view.
+        point_x = min(self.current.width, max(0, (x - left) / old))
+        point_y = min(self.current.height, max(0, (y - top) / old))
+        self.zoom = zoom
+        self.set_view_center(
+            point_x + (width / 2 - x) / zoom,
+            point_y + (height / 2 - y) / zoom
+        )
+        self.refresh_view()
+
+    def set_view_center(self, x, y):
+        """Set the middle of the view, given in image pixels."""
+        center = []
+        for value, length, window in (
+            (x, self.current.width, self.canvas.winfo_width()),
+            (y, self.current.height, self.canvas.winfo_height())
+        ):
+            half = min(length, window / self.zoom) / 2
+            center.append(min(length - half, max(half, value)) / length)
+        self.view_center = tuple(center)
+
+    def zoom_fit(self):
+
+        if self.current is None or self._busy:
+            return
+
+        self.zoom = None
+        self.view_center = (0.5, 0.5)
+        self.refresh_view()
+
+    def compare(self, active):
+
+        if self.current is not None and self.crop_box is None:
+            self._comparing = active
+            self.update_display()
+
+    def on_canvas_press(self, event):
+
+        self._drag = None
+
+        if self.current is None or self._busy:
+            return
+
+        if self.crop_box is not None:
+            part = self.crop_part(event.x, event.y)
+            if part:
+                self._drag = (part, event.x, event.y, self.crop_box)
+        elif self.zoom:
+            self._drag = (
+                "view", event.x, event.y,
+                (
+                    self.view_center[0] * self.current.width,
+                    self.view_center[1] * self.current.height
+                )
+            )
+            self.canvas.config(cursor="fleur")
+
+    def on_canvas_drag(self, event):
+
+        if self._drag is None or self._busy:
+            return
+
+        part, x, y, start = self._drag
+        zoom = self.view[0]
+        dx = (event.x - x) / zoom
+        dy = (event.y - y) / zoom
+
+        if part != "view":
+            if self.crop_box is not None:
+                self.drag_crop(part, dx, dy, start)
+        elif self.zoom:
+            self.set_view_center(start[0] - dx, start[1] - dy)
+            self.refresh_view()
+
+    def on_canvas_release(self, event):
+
+        self._drag = None
+        self.on_canvas_motion(event)
+
+    def on_canvas_double(self, event):
+
+        if self.crop_box is None:
+            if self.zoom:
+                self.zoom_fit()
+            else:
+                self.zoom_to(1.0, event.x, event.y)
+            self._drag = None
+
+    def on_canvas_motion(self, event):
+
+        cursor = ""
+        if self._busy:
+            cursor = "watch"
+        elif self.crop_box is not None:
+            cursor = {
+                "move": "fleur", "nw": "top_left_corner",
+                "ne": "top_right_corner", "sw": "bottom_left_corner",
+                "se": "bottom_right_corner", "n": "top_side",
+                "s": "bottom_side", "w": "left_side", "e": "right_side"
+            }.get(self.crop_part(event.x, event.y), "")
+        elif self.zoom:
+            cursor = "hand2"
+        self.canvas.config(cursor=cursor)
+
+    # --------------------------------------------------
+    # CROP
+    # --------------------------------------------------
+
+    def start_crop(self):
+
+        if self.current is None or self._busy or self.crop_box is not None:
+            return
+
+        self.zoom = None
+        self.view_center = (0.5, 0.5)
+        self.crop_image = self.current
+        width, height = self.current.size
+        self.crop_box = (0, 0, width, height)
+        self.zoom_bar.pack_forget()
+        self.crop_bar.pack()
+        self.on_crop_ratio()
+        self.refresh_view()
+        self.status.config(
+            text="Drag the corners or the frame, Enter applies, Esc cancels"
+        )
+
+    def end_crop(self, refresh=True):
+
+        if self.crop_box is None:
+            return
+
+        self.crop_box = None
+        self.crop_image = None
+        self._drag = None
+        self.canvas.config(cursor="")
+        self.crop_bar.pack_forget()
+        self.zoom_bar.pack()
+        if refresh:
+            self.refresh_view()
+            self.status.config(text="Crop cancelled")
+
+    def current_ratio(self):
+
+        ratio = CROP_RATIOS[self.crop_ratio.get()]
+        if ratio == "original":
+            ratio = self.current.width / self.current.height
+        return ratio
+
+    def on_crop_ratio(self, event=None):
+        """Use the largest centered frame with the selected proportions."""
+        if self.crop_box is None:
+            return
+
+        width, height = self.current.size
+        ratio = self.current_ratio()
+        if ratio:
+            w = min(width, height * ratio)
+            h = w / ratio
+            left, top = (width - w) / 2, (height - h) / 2
+            self.crop_box = (left, top, left + w, top + h)
+            self.draw_crop()
+
+    def crop_part(self, x, y):
+        """Which part of the crop frame is at this canvas position."""
+        zoom, left, top = self.view
+        x1, y1, x2, y2 = self.crop_box
+        x1, x2 = x1 * zoom + left, x2 * zoom + left
+        y1, y2 = y1 * zoom + top, y2 * zoom + top
+        near = 12
+
+        if not (x1 - near <= x <= x2 + near and y1 - near <= y <= y2 + near):
+            return ""
+
+        vertical = "n" if abs(y - y1) <= near else (
+            "s" if abs(y - y2) <= near else "")
+        horizontal = "w" if abs(x - x1) <= near else (
+            "e" if abs(x - x2) <= near else "")
+        part = vertical + horizontal
+
+        # With fixed proportions only the corners change the size.
+        if len(part) == 1 and self.current_ratio():
+            part = ""
+        return part or "move"
+
+    def drag_crop(self, part, dx, dy, start):
+
+        width, height = self.current.size
+        x1, y1, x2, y2 = start
+        smallest = min(16, width, height)
+
+        if part == "move":
+            dx = min(width - x2, max(-x1, dx))
+            dy = min(height - y2, max(-y1, dy))
+            self.crop_box = (x1 + dx, y1 + dy, x2 + dx, y2 + dy)
+            self.draw_crop()
+            return
+
+        if "w" in part:
+            x1 = min(x2 - smallest, max(0, x1 + dx))
+        if "e" in part:
+            x2 = max(x1 + smallest, min(width, x2 + dx))
+        if "n" in part:
+            y1 = min(y2 - smallest, max(0, y1 + dy))
+        if "s" in part:
+            y2 = max(y1 + smallest, min(height, y2 + dy))
+
+        ratio = self.current_ratio()
+        if ratio:
+            # The opposite corner stays; the frame must remain in the image.
+            room_x = x2 if "w" in part else width - x1
+            room_y = y2 if "n" in part else height - y1
+            w = min(
+                max(x2 - x1, (y2 - y1) * ratio), room_x, room_y * ratio
+            )
+            h = w / ratio
+            if "w" in part:
+                x1 = x2 - w
+            else:
+                x2 = x1 + w
+            if "n" in part:
+                y1 = y2 - h
+            else:
+                y2 = y1 + h
+
+        self.crop_box = (x1, y1, x2, y2)
+        self.draw_crop()
+
+    def crop_pixels(self):
+
+        width, height = self.current.size
+        x1, y1, x2, y2 = (round(value) for value in self.crop_box)
+        x1, y1 = min(x1, width - 1), min(y1, height - 1)
+        return (
+            max(0, x1), max(0, y1),
+            min(width, max(x1 + 1, x2)), min(height, max(y1 + 1, y2))
+        )
+
+    def draw_crop(self):
+
+        self.canvas.delete("crop")
+        if self.crop_box is None:
+            return
+
+        zoom, left, top = self.view
+        x1, y1, x2, y2 = self.crop_box
+        x1, x2 = x1 * zoom + left, x2 * zoom + left
+        y1, y2 = y1 * zoom + top, y2 * zoom + top
+        right = left + self.current.width * zoom
+        bottom = top + self.current.height * zoom
+
+        for box in (
+            (left, top, right, y1), (left, y2, right, bottom),
+            (left, y1, x1, y2), (x2, y1, right, y2)
+        ):
+            if box[2] - box[0] >= 1 and box[3] - box[1] >= 1:
+                self.canvas.create_rectangle(
+                    box, fill="#000000", outline="", stipple="gray50",
+                    tags="crop"
+                )
+        for part in (1, 2):
+            x = x1 + (x2 - x1) * part / 3
+            y = y1 + (y2 - y1) * part / 3
+            self.canvas.create_line(x, y1, x, y2, fill="#c7cbea", tags="crop")
+            self.canvas.create_line(x1, y, x2, y, fill="#c7cbea", tags="crop")
+        self.canvas.create_rectangle(
+            x1, y1, x2, y2, outline="#ffffff", width=2, tags="crop"
+        )
+        for x in (x1, x2):
+            for y in (y1, y2):
+                self.canvas.create_rectangle(
+                    x - 5, y - 5, x + 5, y + 5, fill="#6558d3",
+                    outline="#ffffff", tags="crop"
+                )
+
+        box = self.crop_pixels()
+        self.crop_label.config(
+            text=f"{box[2] - box[0]} × {box[3] - box[1]} px"
+        )
+
+    def apply_crop(self):
+
+        if self.crop_box is None or self._busy:
+            return
+
+        box = self.crop_pixels()
+        self.end_crop(refresh=False)
+
+        if box == (0, 0, *self.current.size):
+            self.refresh_view()
+            self.status.config(text="Nothing to crop")
+            return
+
+        self.cancel_pending_preview()
+        self.save_undo()
+        self.current = self.current.crop(box)
+        if self.right_effect_base is not None:
+            self.right_effect_base = self.right_effect_base.crop(box)
+        self.refresh_view()
+        self.status.config(
+            text=f"Cropped to {self.current.width} × {self.current.height} px"
+        )
+
+    # --------------------------------------------------
+    # RESIZE
+    # --------------------------------------------------
+
+    def resize_dialog(self):
+
+        if self.current is None or self._busy:
+            return
+
+        self.end_crop()
+        original_width, original_height = self.current.size
+        window = tk.Toplevel(self.root, bg="#242838", padx=18, pady=16)
+        window.title("Resize Image")
+        window.resizable(False, False)
+        window.transient(self.root)
+
+        width = tk.StringVar(value=str(original_width))
+        height = tk.StringVar(value=str(original_height))
+        keep = tk.BooleanVar(value=True)
+        updating = []
+
+        def linked(source, target, factor):
+            def update(*args):
+                if updating or not keep.get():
+                    return
+                try:
+                    value = max(1, round(int(source.get()) * factor))
+                except ValueError:
+                    return
+                updating.append(True)
+                target.set(str(value))
+                updating.pop()
+            return update
+
+        ratio = original_height / original_width
+        width.trace_add("write", linked(width, height, ratio))
+        height.trace_add("write", linked(height, width, 1 / ratio))
+
+        for row, (text, variable) in enumerate(
+            (("Width (px)", width), ("Height (px)", height))
+        ):
+            ttk.Label(window, text=text).grid(
+                row=row, column=0, sticky="w", pady=4, padx=(0, 12)
+            )
+            entry = ttk.Entry(window, textvariable=variable, width=10)
+            entry.grid(row=row, column=1, sticky="ew", pady=4)
+            if row == 0:
+                entry.focus_set()
+                entry.selection_range(0, tk.END)
+
+        tk.Checkbutton(
+            window, text="Keep proportions", variable=keep,
+            command=linked(width, height, ratio),
+            bg="#242838", fg="#eef0ff", selectcolor="#1b2030",
+            activebackground="#242838", activeforeground="#ffffff",
+            highlightthickness=0, font=("Sans", 9)
+        ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(4, 6))
+
+        presets = tk.Frame(window, bg="#242838")
+        presets.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(0, 12))
+
+        def set_percent(percent):
+            updating.append(True)
+            width.set(str(max(1, round(original_width * percent / 100))))
+            height.set(str(max(1, round(original_height * percent / 100))))
+            updating.pop()
+
+        for percent in (25, 50, 75, 100):
+            ttk.Button(
+                presets, text=f"{percent}%", width=5, style="Bar.TButton",
+                command=lambda value=percent: set_percent(value)
+            ).pack(side=tk.LEFT, padx=(0, 4))
+
+        def confirm(event=None):
+            try:
+                size = (int(width.get()), int(height.get()))
+            except ValueError:
+                size = (0, 0)
+            if min(size) < 1 or size[0] * size[1] > MAX_PIXELS or max(
+                size
+            ) > 65500:
+                messagebox.showerror(
+                    "Resize Image",
+                    "Enter whole numbers for a size of up to 200 megapixels.",
+                    parent=window
+                )
+                return
+            window.destroy()
+            self.resize_image(size)
+
+        buttons = tk.Frame(window, bg="#242838")
+        buttons.grid(row=4, column=0, columnspan=2, sticky="e")
+        ttk.Button(buttons, text="Cancel", command=window.destroy).pack(
+            side=tk.LEFT, padx=(0, 6)
+        )
+        ttk.Button(
+            buttons, text="Resize", style="Primary.TButton", command=confirm
+        ).pack(side=tk.LEFT)
+
+        window.bind("<Return>", confirm)
+        window.bind("<KP_Enter>", confirm)
+        window.bind("<Escape>", lambda event: window.destroy())
+        window.update_idletasks()
+        window.geometry("+{}+{}".format(
+            self.root.winfo_rootx()
+            + (self.root.winfo_width() - window.winfo_reqwidth()) // 2,
+            self.root.winfo_rooty()
+            + (self.root.winfo_height() - window.winfo_reqheight()) // 3
+        ))
+        window.wait_visibility()
+        window.grab_set()
+
+    def resize_image(self, size):
+
+        if self.current is None or self._busy or size == self.current.size:
+            return
+
+        current = self.current
+        effect_base = self.right_effect_base
+        self._image_revision += 1
+
+        def work():
+            return tuple(
+                image.resize(size, Image.Resampling.LANCZOS)
+                if image is not None else None
+                for image in (current, effect_base)
+            )
+
+        def finish(result, error):
+            if error:
+                self.refresh_view()
+                self.status.config(text="Image could not be resized")
+                messagebox.showerror("Resize Error", error)
+                return
+
+            self.save_undo()
+            self.current, self.right_effect_base = result
+            self.zoom = None
+            self.refresh_view()
+            self.status.config(text=f"Resized to {size[0]} × {size[1]} px")
+
+        self.run_task("Resizing... Please wait", work, finish)
 
     # --------------------------------------------------
     # UNDO
     # --------------------------------------------------
 
+    def snapshot(self):
+
+        # References are enough: images are never modified in place.
+        return {
+            "current": self.current,
+            "right_effect_base": self.right_effect_base,
+            "sliders": self.get_adjustments()
+        }
+
     def save_undo(self):
 
         if self.current is not None:
             self._image_revision += 1
-
-            # References are enough: images are never modified in place.
-            self.undo_stack.append({
-                "current": self.current,
-                "right_effect_base": self.right_effect_base,
-                "sliders": self.get_adjustments()
-            })
+            self.redo_stack.clear()
+            self.undo_stack.append(self.snapshot())
 
             while len(self.undo_stack) > 1 and (
                 len(self.undo_stack) > MAX_UNDO_STEPS
@@ -1259,20 +2067,31 @@ class FotoFlux:
 
     def undo(self):
 
-        if self._busy or not self.undo_stack:
+        self.step_history(self.undo_stack, self.redo_stack, "Undo completed")
+
+    def redo(self):
+
+        self.step_history(self.redo_stack, self.undo_stack, "Redo completed")
+
+    def step_history(self, source, target, message):
+
+        if self._busy or not source:
             return
 
         self.cancel_pending_preview()
-        state = self.undo_stack.pop()
+        target.append(self.snapshot())
+        state = source.pop()
         self._image_revision += 1
+
+        if state["current"].size != self.current.size:
+            self.zoom = None
 
         self.current = state["current"]
         self.right_effect_base = state["right_effect_base"]
-
         self.set_adjustments(state["sliders"])
 
         self.refresh_view()
-        self.status.config(text="Undo completed")
+        self.status.config(text=message)
 
     # --------------------------------------------------
     # ADJUSTMENTS
@@ -1335,10 +2154,10 @@ class FotoFlux:
             # Only the visible size is processed while dragging; self.current
             # keeps the full resolution for Apply Adjustments and Save As.
             preview = self.scaled_current()
+            settings = self.get_adjustments()
             self.preview_image = self.adjust_image(
-                preview,
-                self.get_adjustments(),
-                preview.width / self.current.width
+                preview, settings, self.view[0],
+                self.preview_contrast_level(settings[0])
             )
             self.update_display()
             self.status.config(text="Live preview - press Apply Adjustments to commit")
@@ -1346,6 +2165,19 @@ class FotoFlux:
             self.preview_image = None
             self.update_display()
             self.status.config(text=f"Preview error: {error}")
+
+    def preview_contrast_level(self, brightness):
+        """Contrast depends on the whole photo, not on its visible part."""
+        cache = self._contrast_cache
+        if cache is None or cache[0] is not self.current:
+            small = self.current.resize(
+                (min(256, self.current.width), min(256, self.current.height)),
+                Image.Resampling.BOX, reducing_gap=2.0
+            ).convert("RGB")
+            cache = self._contrast_cache = (self.current, small)
+        return contrast_level(
+            ImageEnhance.Brightness(cache[1]).enhance(brightness)
+        )
 
     def cancel_pending_preview(self):
 
@@ -1356,11 +2188,12 @@ class FotoFlux:
                 pass
             self._preview_after_id = None
 
-    def adjust_image(self, image, settings, scale=1.0):
+    def adjust_image(self, image, settings, scale=1.0, level=None):
         """Apply slider settings. Does not touch Tk, so threads may call it.
 
         scale is the size of image relative to the full-resolution photo; it
         keeps the blur in a reduced preview as strong as in the final result.
+        level is the average brightness of the photo if image is a part of it.
         """
         brightness, contrast, saturation, sharpness, blur, temp = settings
 
@@ -1369,9 +2202,16 @@ class FotoFlux:
 
         result, alpha = split_alpha(image)
 
+        if brightness != 1.0:
+            result = ImageEnhance.Brightness(result).enhance(brightness)
+
+        if contrast != 1.0:
+            if level is None:
+                level = contrast_level(result)
+            gray = Image.new("RGB", result.size, (int(level + 0.5),) * 3)
+            result = Image.blend(gray, result, contrast)
+
         for enhancer, value in (
-            (ImageEnhance.Brightness, brightness),
-            (ImageEnhance.Contrast, contrast),
             (ImageEnhance.Color, saturation),
             (ImageEnhance.Sharpness, sharpness)
         ):
@@ -1501,12 +2341,18 @@ class FotoFlux:
             return
 
         source = self.current
+        strength = self.filter_strength.get() / 100
         self._image_revision += 1
 
         def work():
             image, alpha = split_alpha(source)
-            return join_alpha(
-                self.filter_engine(image, key).convert("RGB"), alpha
+            image = join_alpha(image, alpha)
+            filtered = join_alpha(
+                self.filter_engine(image.convert("RGB"), key).convert("RGB"),
+                alpha
+            )
+            return image, filtered, self.blend_filter(
+                image, filtered, strength
             )
 
         def finish(result, error):
@@ -1521,11 +2367,45 @@ class FotoFlux:
             if self.right_effect_base is None:
                 self.right_effect_base = self.current
 
-            self.current = result
+            before, filtered, self.current = result
+            self._last_filter = [before, filtered, self.current]
             self.refresh_view()
             self.status.config(text=f"Filter applied: {name}")
 
         self.run_task(f"Applying filter: {name}...", work, finish)
+
+    def blend_filter(self, before, filtered, strength):
+
+        if strength >= 1:
+            return filtered
+        return Image.blend(before, filtered, strength)
+
+    def on_strength_change(self, value=None):
+        """Change the strength of the filter that was just applied."""
+        if self._strength_after_id is not None:
+            self.root.after_cancel(self._strength_after_id)
+        self._strength_after_id = self.root.after(60, self.update_strength)
+
+    def update_strength(self):
+
+        self._strength_after_id = None
+
+        if (
+            self._busy or self._last_filter is None
+            or self._last_filter[2] is not self.current
+        ):
+            return
+
+        before, filtered, _ = self._last_filter
+        self._image_revision += 1
+        self.redo_stack.clear()
+        self.current = self._last_filter[2] = self.blend_filter(
+            before, filtered, self.filter_strength.get() / 100
+        )
+        self.refresh_view()
+        self.status.config(
+            text=f"Filter strength: {self.filter_strength.get():.0f}%"
+        )
 
     def filter_engine(self, image, key):
 
@@ -1864,11 +2744,107 @@ class FotoFlux:
         return image
 
     # --------------------------------------------------
-    # AI SELECTIVE BLUR
+    # AI BACKGROUND TOOLS
     # --------------------------------------------------
 
-    def apply_selective_blur(self, target):
-        """Blur only the detected foreground or background using rembg."""
+    def background_color(self):
+
+        if self.current is None:
+            self.apply_ai("color")
+            return
+
+        color = colorchooser.askcolor(
+            "#ffffff", title="Background Color", parent=self.root
+        )[1]
+        if color:
+            self.apply_ai("color", color)
+
+    def background_picture(self):
+
+        if self.current is None:
+            self.apply_ai("picture")
+            return
+        if self._busy or self._selective_busy:
+            return
+
+        path = self.ask_path("Background Picture", OPEN_EXTENSIONS)
+        if not path:
+            return
+        try:
+            with Image.open(path) as source:
+                picture = self.load_image(source)[0]
+        except Exception as error:
+            messagebox.showerror("Open Error", str(error))
+            return
+        self.apply_ai("picture", picture)
+
+    def subject_mask(self, source):
+        """Find the main subject: white in the returned mask."""
+        skip_unused_matting()
+        from rembg import new_session, remove
+
+        if self._rembg_session is None:
+            self._rembg_session = new_session("u2net")
+
+        # Segment a reduced copy for better performance, then enlarge mask.
+        analysis_image = source.copy()
+        analysis_image.thumbnail((1400, 1400), Image.Resampling.LANCZOS)
+        mask = remove(
+            analysis_image, session=self._rembg_session,
+            only_mask=True, post_process_mask=True
+        )
+        if not isinstance(mask, Image.Image):
+            mask = Image.fromarray(mask)
+        mask = mask.convert("L").resize(source.size, Image.Resampling.LANCZOS)
+        # Feather the boundary to avoid a hard cutout edge.
+        feather = max(1.5, min(5.0, min(source.size) / 350.0))
+        return mask.filter(ImageFilter.GaussianBlur(radius=feather))
+
+    def render_ai(self, source, alpha, mask, action, option, strength):
+        """Create the result of an AI tool. Runs in a thread."""
+        if action in ("background", "foreground"):
+            # Same visible strength for small and large photos.
+            radius = strength * max(1.0, max(source.size) / 1600.0)
+            area = ImageOps.invert(mask) if action == "background" else mask
+            result = Image.composite(
+                blur_masked(source, area, radius), source, area
+            )
+            return join_alpha(result, alpha)
+
+        if action == "mono":
+            gray = ImageOps.grayscale(source).convert("RGB")
+            return join_alpha(Image.composite(source, gray, mask), alpha)
+
+        subject = cut_out(source, mask)
+        if alpha is not None:
+            mask = ImageChops.multiply(mask, alpha)
+
+        if action == "remove":
+            return join_alpha(subject, mask)
+
+        if action == "color":
+            backdrop = Image.new("RGB", source.size, option)
+        else:
+            picture = option
+            if picture.mode == "RGBA":
+                backdrop = Image.new("RGB", picture.size, "white")
+                backdrop.paste(picture, mask=picture.getchannel("A"))
+                picture = backdrop
+            backdrop = ImageOps.fit(
+                picture, source.size, Image.Resampling.LANCZOS
+            )
+        return Image.composite(subject, backdrop, mask)
+
+    def set_ai_buttons(self, state):
+
+        for button in (
+            self.foreground_blur_button, self.background_blur_button,
+            self.background_menu_button
+        ):
+            button.configure(state=state)
+
+    def apply_ai(self, action, option=None):
+        """Detect the subject with rembg and change it or its background."""
         if self._selective_busy or self._busy:
             return
 
@@ -1876,46 +2852,29 @@ class FotoFlux:
             messagebox.showinfo("FotoFlux", "Please open an image first.")
             return
 
-        source, alpha = split_alpha(self.current)
+        self.end_crop()
+        current = self.current
+        source, alpha = split_alpha(current)
         revision = self._image_revision
-        radius = float(self.selective_blur_strength.get())
+        strength = float(self.selective_blur_strength.get())
+        # The subject does not move when an AI tool was applied before.
+        cached = None
+        if self._mask_cache and any(
+            image is current for image in self._mask_cache[0]
+        ):
+            cached = self._mask_cache[1]
         self._selective_busy = True
-        self.foreground_blur_button.configure(state="disabled")
-        self.background_blur_button.configure(state="disabled")
+        self.set_ai_buttons("disabled")
         self.status.config(text="AI is detecting the main subject... Please wait")
         outcome = {}
 
         def worker():
             try:
-                from rembg import new_session, remove
-
-                if self._rembg_session is None:
-                    self._rembg_session = new_session("u2net")
-
-                # Segment a reduced copy for better performance, then enlarge mask.
-                analysis_image = source.copy()
-                analysis_image.thumbnail((1400, 1400), Image.Resampling.LANCZOS)
-                mask = remove(
-                    analysis_image, session=self._rembg_session,
-                    only_mask=True, post_process_mask=True
+                mask = cached or self.subject_mask(source)
+                result = self.render_ai(
+                    source, alpha, mask, action, option, strength
                 )
-                if not isinstance(mask, Image.Image):
-                    mask = Image.fromarray(mask)
-                mask = mask.convert("L").resize(source.size, Image.Resampling.LANCZOS)
-                # Feather the boundary to avoid a hard cutout edge.
-                feather = max(1.5, min(5.0, min(source.size) / 350.0))
-                mask = mask.filter(ImageFilter.GaussianBlur(radius=feather))
-
-                blurred = source.filter(ImageFilter.GaussianBlur(radius=radius))
-                if target == "background":
-                    # White mask = subject; invert it to blur the background.
-                    blend_mask = ImageOps.invert(mask)
-                else:
-                    blend_mask = mask
-                result = join_alpha(
-                    Image.composite(blurred, source, blend_mask), alpha
-                )
-                outcome["result"] = result
+                outcome["result"] = (result, mask)
             except Exception as error:
                 outcome["error"] = str(error) or type(error).__name__
 
@@ -1927,25 +2886,24 @@ class FotoFlux:
             if thread.is_alive():
                 self.root.after(50, poll)
                 return
-            self._finish_selective_blur(
-                outcome.get("result"), target, revision, outcome.get("error")
+            self._finish_ai(
+                outcome.get("result"), action, revision, outcome.get("error")
             )
 
         self.root.after(50, poll)
 
-    def _finish_selective_blur(self, result, target, revision, error):
+    def _finish_ai(self, result, action, revision, error):
         self._selective_busy = False
-        self.foreground_blur_button.configure(state="normal")
-        self.background_blur_button.configure(state="normal")
+        self.set_ai_buttons("normal")
 
         if revision != self._image_revision:
-            self.status.config(text="Selective blur cancelled because the image changed")
+            self.status.config(text="AI tool cancelled because the image changed")
             return
 
         if error:
             if "No module named 'rembg'" in error or "rembg" in error.lower() and "module" in error.lower():
                 messagebox.showerror(
-                    "AI Selective Blur - Missing component",
+                    "AI Tools - Missing component",
                     "The AI segmentation package is not installed.\n\n"
                     "Install it in a Python virtual environment with:\n\n"
                     "python3 -m venv .venv\n"
@@ -1955,8 +2913,8 @@ class FotoFlux:
                     "Then start FotoFlux using the Python interpreter from .venv."
                 )
             else:
-                messagebox.showerror("Selective Blur Error", error)
-            self.status.config(text="Selective blur could not be completed")
+                messagebox.showerror("AI Tool Error", error)
+            self.status.config(text="The AI tool could not be completed")
             return
 
         self.save_undo()
@@ -1964,10 +2922,18 @@ class FotoFlux:
         if self.right_effect_base is None:
             self.right_effect_base = self.current
 
-        self.current = result
+        image, mask = result
+        self._mask_cache = ((self.current, image), mask)
+        self.current = image
         self.refresh_view()
-        label = "Background Blur" if target == "background" else "Foreground Blur"
-        self.status.config(text=f"{label} applied successfully")
+        self.status.config(text={
+            "background": "Background blurred",
+            "foreground": "Subject blurred",
+            "remove": "Background removed - save as PNG or WebP to keep it",
+            "mono": "Background changed to black and white",
+            "color": "Background color applied",
+            "picture": "Background picture applied"
+        }[action])
 
     # --------------------------------------------------
     # ROTATION AND FLIP
@@ -1981,6 +2947,7 @@ class FotoFlux:
         self.cancel_pending_preview()
         self.save_undo()
 
+        self.zoom = None
         self.current = self.current.rotate(angle, expand=True)
 
         if self.right_effect_base is not None:
@@ -2036,6 +3003,7 @@ class FotoFlux:
         self.cancel_pending_preview()
         self.save_undo()
 
+        self.zoom = None
         self.current = self.original
         self.right_effect_base = None
 
@@ -2043,7 +3011,7 @@ class FotoFlux:
 
         self.reset_slider_values()
 
-        self.update_display()
+        self.refresh_view()
 
         self.status.config(
             text="Original image restored"
@@ -2066,7 +3034,11 @@ class FotoFlux:
             return
 
         name, extension = os.path.splitext(os.path.basename(self.image_path))
-        if extension[1:].lower() not in SAVE_EXTENSIONS:
+        if extension[1:].lower() not in SAVE_EXTENSIONS or (
+            # JPEG and BMP would lose the transparent background.
+            self.current.mode == "RGBA"
+            and extension.lower() in (".jpg", ".jpeg", ".bmp")
+        ):
             extension = ".png"
 
         path = self.ask_path(
@@ -2102,6 +3074,7 @@ class FotoFlux:
                 messagebox.showerror("Save Error", error)
                 return
 
+            self.saved_state = (current, settings)
             self.status.config(text=f"Saved: {os.path.basename(path)}")
             messagebox.showinfo("FotoFlux", "Image successfully saved.")
 
@@ -2170,5 +3143,10 @@ if __name__ == "__main__":
     root = tk.Tk(className="FotoFlux")
 
     app = FotoFlux(root)
+
+    # A photo opened from the file manager is passed as an argument.
+    if len(sys.argv) > 1:
+        root.update()
+        app.open_path(sys.argv[1])
 
     root.mainloop()
