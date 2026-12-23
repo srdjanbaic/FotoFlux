@@ -1,0 +1,13 @@
+Package: fotoflux
+Version: @VERSION@
+Section: graphics
+Priority: optional
+Architecture: amd64
+Installed-Size: @SIZE@
+Maintainer: FotoFlux Team <srdjan.baic@outlook.com>
+Homepage: https://github.com/srdjanbaic/FotoFlux
+Depends: libc6 (>= @GLIBC@), libbrotli1, libbsd0, libffi8, libfontconfig1, libfreetype6, libgomp1, libmd0, libpng16-16, libssl3, libstdc++6, libtcl8.6, libtk8.6, libuuid1, libx11-6, libxau6, libxcb1, libxdmcp6, libxext6, libxft2, libxrender1, libxss1, tk8.6-blt2.5, ca-certificates
+Description: Desktop photo editor with AI-powered selective blur
+ Photo editing application featuring image adjustments,
+ creative filters and AI-powered selective blur.
+ Uses local U2-Net AI inference through ONNX Runtime.

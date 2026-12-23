@@ -62,6 +62,17 @@ The Debian package targets Debian 12 and newer, Ubuntu 22.04 and newer, and comp
 
 Compatibility should be verified on each target distribution.
 
+## Building the Debian package
+
+With Docker installed, run:
+
+    packaging/build-deb.sh
+
+The package is written to `dist/`. Building in Docker (Ubuntu 22.04) keeps it
+compatible with older distributions. To build without Docker, use
+`packaging/build-deb.sh --local`; that package only works on the same or newer
+distribution versions.
+
 ## License
 
 FotoFlux is distributed under the MIT License.

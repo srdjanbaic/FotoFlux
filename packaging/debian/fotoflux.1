@@ -1,0 +1,21 @@
+.TH FOTOFLUX 1 "" "FotoFlux @VERSION@" "User Commands"
+.SH NAME
+fotoflux \- desktop photo editor with AI-powered selective blur
+.SH SYNOPSIS
+.B fotoflux
+.SH DESCRIPTION
+.B FotoFlux
+is a desktop application for editing photographs.
+.PP
+It provides image adjustments, creative filters and AI-powered
+background and foreground blur using local U2-Net inference
+through ONNX Runtime.
+.SH AI MODEL
+The AI model is downloaded when an AI blur feature is first used.
+Model files are stored in the user's cache directory.
+.SH FILES
+.TP
+.I ~/.cache/fotoflux/
+Default directory for AI model files.
+.SH LICENSE
+FotoFlux is distributed under the MIT License.

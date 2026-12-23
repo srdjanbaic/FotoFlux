@@ -1,0 +1,64 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: FotoFlux
+Source: https://github.com/srdjanbaic/FotoFlux
+
+Files: *
+Copyright: 2026 FotoFlux contributors
+License: MIT
+ See the accompanying LICENSE file.
+
+Files: usr/lib/fotoflux/_internal/attrs-*.dist-info/*
+Copyright: attrs contributors
+License: MIT
+
+Files: usr/lib/fotoflux/_internal/imageio-*.dist-info/*
+Copyright: ImageIO contributors
+License: BSD-2-Clause
+
+Files: usr/lib/fotoflux/_internal/jsonschema-*.dist-info/*
+Copyright: Python Software Foundation and jsonschema contributors
+License: MIT
+
+Files: usr/lib/fotoflux/_internal/numpy*
+Copyright: NumPy developers and contributors
+License: BSD-3-Clause and additional licenses
+
+Files: usr/lib/fotoflux/_internal/onnxruntime*
+Copyright: Microsoft Corporation
+License: MIT
+
+Files: usr/lib/fotoflux/_internal/PIL/*
+Copyright: Pillow contributors
+License: MIT-CMU
+
+Files: usr/lib/fotoflux/_internal/pymatting*
+Copyright: PyMatting contributors
+License: MIT
+
+Files: usr/lib/fotoflux/_internal/rembg*
+Copyright: rembg contributors
+License: MIT
+
+Files: usr/lib/fotoflux/_internal/skimage*
+Copyright: scikit-image contributors and other copyright holders
+License: BSD-3-Clause and additional licenses
+
+Files: usr/lib/fotoflux/_internal/scipy*
+Copyright: SciPy developers and other copyright holders
+License: BSD-3-Clause and additional licenses
+
+Files: usr/lib/fotoflux/_internal/numba*
+Copyright: Anaconda, Inc. and Numba contributors
+License: BSD
+
+Files: usr/lib/fotoflux/_internal/llvmlite*
+Copyright: Anaconda, Inc. and LLVM contributors
+License: BSD-2-Clause and Apache-2.0 with LLVM exception
+
+Files: usr/lib/fotoflux/_internal/tqdm-*.dist-info/*
+Copyright: tqdm contributors
+License: MPL-2.0 and MIT
+
+Files: usr/lib/fotoflux/_internal/setuptools/*
+Copyright: Python Packaging Authority and contributors
+License: MIT
