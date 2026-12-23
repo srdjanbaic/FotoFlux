@@ -8,6 +8,8 @@ fotoflux (1.0.2) stable; urgency=medium
   * Lower memory use for Undo.
   * Make Posterize clearly visible and the duplicate filters distinct.
   * Mouse wheel scrolling and Ctrl+O, Ctrl+S, Ctrl+Z shortcuts.
+  * Use the desktop's file dialog (Zenity); fix invisible names in the
+    built-in one and find images with uppercase extensions (.JPG).
 
  -- FotoFlux Team <srdjan.baic@outlook.com>  Wed, 23 Dec 2026 01:10:00 +0100
 

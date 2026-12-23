@@ -30,6 +30,7 @@
 - Live image preview
 - Keyboard shortcuts: Ctrl+O (open), Ctrl+S (save as), Ctrl+Z (undo)
 - Simple desktop interface
+- Native file dialogs (uses Zenity when it is installed)
 - Designed for Linux desktop environments
 
 ## AI Requirements

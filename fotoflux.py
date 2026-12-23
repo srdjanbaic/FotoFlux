@@ -6,11 +6,20 @@ from tkinter import ttk, filedialog, messagebox
 from PIL import Image, ImageTk, ImageEnhance, ImageFilter, ImageOps
 
 import os
+import shutil
+import subprocess
+import sys
 import threading
+import time
 
 
 APP_NAME = "FotoFlux"
 VERSION = "1.0.2"
+
+OPEN_EXTENSIONS = (
+    "jpg", "jpeg", "png", "webp", "bmp", "tif", "tiff", "gif"
+)
+SAVE_EXTENSIONS = ("jpg", "jpeg", "png", "webp", "tif", "tiff", "bmp")
 
 # Undo keeps at most this many steps and roughly this much image data.
 MAX_UNDO_STEPS = 20
@@ -150,6 +159,12 @@ class FotoFlux:
             ("Pixelate", "pixelate"),
             ("Posterize", "posterize"),
         ]
+
+        # Before 8.6.14, Tk's own file dialog takes the text color from the
+        # desktop theme but always has a white list, so names vanish with a
+        # dark theme. The released package is built with such a version.
+        self.root.option_add("*TkFDialog*Canvas.foreground", "black", 80)
+        self.root.option_add("*__tk_filedialog*Canvas.foreground", "black", 80)
 
         self.build_interface()
         self.update_display()
@@ -947,6 +962,121 @@ class FotoFlux:
         self.filter_canvas.yview_moveto(0)
 
     # --------------------------------------------------
+    # FILE DIALOGS
+    # --------------------------------------------------
+
+    def ask_path(self, title, extensions, save_as=None):
+        """Ask for a file, with the desktop's dialog when it is available.
+
+        save_as is the suggested path when saving. Returns "" if cancelled.
+        """
+        # Tk and Zenity both treat patterns as case-sensitive.
+        patterns = [
+            f"*.{variant}"
+            for extension in extensions
+            for variant in (extension, extension.upper())
+        ]
+
+        path = self.ask_path_zenity(title, patterns, save_as)
+
+        if path is None:
+            folder = self.dialog_folder()
+            options = {
+                "title": title,
+                "parent": self.root,
+                "initialdir": folder,
+                "filetypes": [
+                    ("Image files", " ".join(patterns)),
+                    ("All files", "*")
+                ]
+            }
+            if save_as:
+                options["initialfile"] = os.path.basename(save_as)
+                path = filedialog.asksaveasfilename(**options)
+            else:
+                path = filedialog.askopenfilename(**options)
+
+        return path or ""
+
+    def dialog_folder(self):
+
+        if self.image_path:
+            folder = os.path.dirname(os.path.abspath(self.image_path))
+            if os.path.isdir(folder):
+                return folder
+        return os.path.expanduser("~")
+
+    def ask_path_zenity(self, title, patterns, save_as):
+        """Use the GTK file dialog. Returns None if it cannot be used."""
+        program = shutil.which("zenity")
+        if program is None:
+            return None
+
+        command = [
+            program, "--file-selection", f"--title={title}",
+            "--file-filter=Image files | " + " ".join(patterns),
+            "--file-filter=All files | *"
+        ]
+        if save_as:
+            # Zenity 4 always confirms overwriting, Zenity 3 needs the option.
+            command += [
+                "--save", "--confirm-overwrite", f"--filename={save_as}"
+            ]
+        else:
+            # A plain folder makes Zenity 4.0 show its parent instead. A file
+            # in it works everywhere, even if that file does not exist.
+            command.append("--filename=" + (
+                os.path.abspath(self.image_path) if self.image_path
+                else os.path.join(self.dialog_folder(), "image")
+            ))
+
+        # The packaged program must not pass its bundled libraries on.
+        environment = dict(os.environ)
+        if getattr(sys, "frozen", False):
+            original = environment.pop("LD_LIBRARY_PATH_ORIG", None)
+            environment.pop("LD_LIBRARY_PATH", None)
+            if original:
+                environment["LD_LIBRARY_PATH"] = original
+
+        try:
+            process = subprocess.Popen(
+                command, env=environment,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
+            )
+        except OSError:
+            return None
+
+        # Keep the window painted, but not usable, while the dialog is open.
+        self.set_busy(True)
+        # The dialog is a separate program, so it could end up hidden behind
+        # this window. Step back when this window is activated meanwhile.
+        bindings = [
+            (event, self.root.bind(event, lambda e: self.root.lower(), "+"))
+            for event in ("<FocusIn>", "<Button-1>")
+        ]
+        try:
+            while process.poll() is None:
+                self.root.update()
+                time.sleep(0.02)
+            for event, binding in bindings:
+                self.root.unbind(event, binding)
+            self.set_busy(False)
+            self.root.lift()
+        except tk.TclError:
+            # The main window was closed.
+            process.terminate()
+            return ""
+
+        output = os.fsdecode(process.stdout.read())
+        process.stdout.close()
+
+        if process.returncode == 0:
+            return output.removesuffix("\n")
+        if process.returncode == 1:
+            return ""
+        return None
+
+    # --------------------------------------------------
     # OPEN IMAGE
     # --------------------------------------------------
 
@@ -955,13 +1085,7 @@ class FotoFlux:
         if self._busy:
             return
 
-        path = filedialog.askopenfilename(
-            title="Open Image",
-            filetypes=[
-                ("Image files", "*.jpg *.jpeg *.png *.webp *.bmp *.tif *.tiff *.gif"),
-                ("All files", "*.*")
-            ]
-        )
+        path = self.ask_path("Open Image", OPEN_EXTENSIONS)
 
         if not path:
             return
@@ -1352,14 +1476,14 @@ class FotoFlux:
 
     def apply_filter(self, key, name):
 
+        if self._busy:
+            return
+
         if self.current is None:
             messagebox.showinfo(
                 "FotoFlux",
                 "Please open an image first."
             )
-            return
-
-        if self._busy:
             return
 
         self.cancel_pending_preview()
@@ -1745,11 +1869,11 @@ class FotoFlux:
 
     def apply_selective_blur(self, target):
         """Blur only the detected foreground or background using rembg."""
-        if self.current is None:
-            messagebox.showinfo("FotoFlux", "Please open an image first.")
+        if self._selective_busy or self._busy:
             return
 
-        if self._selective_busy or self._busy:
+        if self.current is None:
+            messagebox.showinfo("FotoFlux", "Please open an image first.")
             return
 
         source, alpha = split_alpha(self.current)
@@ -1931,6 +2055,9 @@ class FotoFlux:
 
     def save_image(self):
 
+        if self._busy:
+            return
+
         if self.current is None:
             messagebox.showinfo(
                 "FotoFlux",
@@ -1938,23 +2065,27 @@ class FotoFlux:
             )
             return
 
-        if self._busy:
-            return
+        name, extension = os.path.splitext(os.path.basename(self.image_path))
+        if extension[1:].lower() not in SAVE_EXTENSIONS:
+            extension = ".png"
 
-        path = filedialog.asksaveasfilename(
-            title="Save Image",
-            defaultextension=".jpg",
-            filetypes=[
-                ("JPEG", "*.jpg"),
-                ("PNG", "*.png"),
-                ("WebP", "*.webp"),
-                ("TIFF", "*.tiff"),
-                ("BMP", "*.bmp")
-            ]
+        path = self.ask_path(
+            "Save Image (.jpg, .png, .webp, .tiff or .bmp)",
+            SAVE_EXTENSIONS,
+            os.path.join(self.dialog_folder(), f"{name}_edited{extension}")
         )
 
         if not path:
             return
+
+        # The name decides the format; without a known one, use the default.
+        if os.path.splitext(path)[1][1:].lower() not in SAVE_EXTENSIONS:
+            path += extension
+            if os.path.exists(path) and not messagebox.askyesno(
+                "FotoFlux",
+                f"{os.path.basename(path)} already exists. Replace it?"
+            ):
+                return
 
         # Uncommitted slider values are visible, so they are saved as well.
         current = self.current
